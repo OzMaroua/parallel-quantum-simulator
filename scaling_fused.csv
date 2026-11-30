@@ -1,6 +1,0 @@
-circuit,n,depth,topology,gates,sched,threads,chunk,reduce,circ_ms,red_ms,speedup,efficiency,norm_err,fuse,block_bits,ops,ai_flop_per_byte,gflops,abs_speedup
-random,20,30,linear,1170,static,1,0,partial,2537.560,0.930,0.868,0.868,3.51e-14,5,0,270,7.56,26.98,0.444
-random,20,30,linear,1170,static,2,0,partial,1550.907,0.574,1.671,0.836,1.18e-14,5,0,270,7.56,44.14,0.741
-random,20,30,linear,1170,static,4,0,partial,1354.288,0.517,2.264,0.566,8.99e-15,5,0,270,7.56,50.54,0.863
-random,20,30,linear,1170,static,8,0,partial,946.328,0.424,2.683,0.335,1.38e-14,5,0,270,7.56,72.33,1.257
-random,20,30,linear,1170,static,10,0,partial,849.200,0.513,3.242,0.324,1.62e-14,5,0,270,7.56,80.61,1.408

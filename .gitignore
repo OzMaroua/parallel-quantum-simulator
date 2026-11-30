@@ -1,0 +1,25 @@
+# Compiled binaries
+*.exe
+*.o
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Benchmark outputs
+benchmarks/results/*.csv
+benchmarks/plots/*.png
+
+# Profiling outputs
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
