@@ -1,0 +1,15 @@
+\begin{table}[htbp]
+\centering
+\caption{Performance comparison of sequential, parallel and gate-fused quantum simulators.}
+\label{tab:fusion}
+\begin{tabular}{rrrrrrrrrr}
+\toprule
+$n$ & $T$ & Tile & Seq. (s) & PAR (s) & Fused (s) & Prep. (s) & Total (s) & PAR/Fused & Seq/Fused \\
+\midrule
+22 & 4 & 8 & 8.051000 & 5.885000 & 19.333822 & 0.013464 & 19.347286 & 0.304 & 0.416 \\
+22 & 4 & 16 & 8.051000 & 5.885000 & 19.172188 & 0.014056 & 19.186244 & 0.307 & 0.420 \\
+22 & 4 & 32 & 8.051000 & 5.885000 & 20.002053 & 0.014281 & 20.016334 & 0.294 & 0.403 \\
+22 & 4 & 64 & 8.051000 & 5.885000 & 18.365624 & 0.014574 & 18.380199 & 0.320 & 0.438 \\
+\bottomrule
+\end{tabular}
+\end{table}

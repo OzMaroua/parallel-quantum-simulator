@@ -1,0 +1,1271 @@
+\documentclass[10pt,a4paper]{article}
+
+% ------------------------------------------------
+% PACKAGES
+% ------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\usepackage{multirow}
+\usepackage{fancyhdr}
+
+\geometry{margin=2cm}
+\setlength{\parskip}{0.3em}
+\setlength{\abovedisplayskip}{3pt}\setlength{\belowdisplayskip}{3pt}
+\setlength{\abovedisplayshortskip}{2pt}\setlength{\belowdisplayshortskip}{2pt}
+\setlist{itemsep=0pt,topsep=2pt,parsep=0pt}
+\makeatletter\renewcommand{\ALG@beginalgorithmic}{\small}\makeatother
+\setlength{\parindent}{0pt}
+
+% Image macro: draws a placeholder box if the file is missing
+\newcommand{\fig}[2][\textwidth]{%
+  \IfFileExists{#2}{\includegraphics[width=#1]{#2}}%
+  {\fbox{\parbox{0.85\textwidth}{\centering Missing image: \texttt{\detokenize{#2}}}}}}
+
+% ------------------------------------------------
+% CODE LISTINGS
+% ------------------------------------------------
+\definecolor{codegreen}{rgb}{0,0.45,0}
+\definecolor{codegray}{rgb}{0.45,0.45,0.45}
+\definecolor{codepurple}{rgb}{0.55,0,0.65}
+\definecolor{backcolour}{rgb}{0.97,0.97,0.97}
+
+\lstdefinestyle{mystyle}{
+    backgroundcolor=\color{backcolour},
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue},
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=left,
+    numbersep=5pt,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=4
+}
+
+\lstset{style=mystyle}
+
+% ------------------------------------------------
+% DOCUMENT
+% ------------------------------------------------
+\begin{document}
+
+% ------------------------------------------------
+% HEADER
+% ------------------------------------------------
+\pagestyle{fancy}
+\fancyhf{}
+
+\setlength{\headheight}{16pt}
+\setlength{\headsep}{10pt}
+
+\fancyhead[L]{%
+    \IfFileExists{esi-logo.png}{\includegraphics[height=0.6cm]{esi-logo.png}}{}
+}
+\fancyhead[R]{\small HPC Lab N$^\circ$2: Parallel Programming Using POSIX Threads}
+
+\renewcommand{\headrulewidth}{0.6pt}
+\renewcommand{\footrulewidth}{0pt}
+\fancyfoot[C]{\small\thepage}
+
+% ------------------------------------------------
+% TITLE
+% ------------------------------------------------
+\begin{center}
+    {\LARGE\bfseries
+    Parallel State-Vector Quantum Circuit\\
+    Simulation with Pthreads
+    }\\[0.2cm]
+
+\end{center}
+\fbox{%
+    \begin{minipage}{\dimexpr\textwidth-2\fboxsep-2\fboxrule\relax}
+        \raggedright
+        \vspace{0.2cm}
+        \textbf{Full Name:} Ouldzmirli Aicha Maroua\\[0.2cm]
+        \textbf{Group:} SID1
+        \vspace{0.2cm}
+    \end{minipage}
+}
+% ================================================================
+\section{Problem Addressed}
+% ================================================================
+
+The objective of this project is to simulate the evolution of a
+quantum state vector through a quantum circuit on a classical
+computer. A register of $n$ qubits is represented by
+$N=2^n$ complex amplitudes, updated by applying quantum gates.
+
+\subsection{Quantum Gate Representation}
+
+The simulator implements the following unitary gates.
+
+\paragraph{Single-qubit gates:}
+
+\[
+H=\frac{1}{\sqrt{2}}
+\begin{pmatrix}
+1&1\\
+1&-1
+\end{pmatrix},
+\qquad
+RX(\theta)=
+\begin{pmatrix}
+\cos(\theta/2)&-i\sin(\theta/2)\\
+-i\sin(\theta/2)&\cos(\theta/2)
+\end{pmatrix},
+\]
+
+\[
+RZ(\theta)=
+\begin{pmatrix}
+e^{-i\theta/2}&0\\
+0&e^{i\theta/2}
+\end{pmatrix}.
+\]
+
+\paragraph{Two-qubit gates:}
+
+Using the computational basis
+$\{|00\rangle,|01\rangle,|10\rangle,|11\rangle\}$,
+the controlled gates are defined as:
+
+\[
+CNOT=
+\begin{pmatrix}
+1&0&0&0\\
+0&1&0&0\\
+0&0&0&1\\
+0&0&1&0
+\end{pmatrix},
+\qquad
+CZ=
+\begin{pmatrix}
+1&0&0&0\\
+0&1&0&0\\
+0&0&1&0\\
+0&0&0&-1
+\end{pmatrix}.
+\]
+
+Single-qubit gates update pairs of amplitudes, whereas two-qubit
+gates operate on groups of four amplitudes, identified using the
+corresponding qubit indices.
+
+\subsection{Circuit Structure}
+
+The simulated circuit starts by applying a Hadamard gate to every
+qubit, followed by $L$ layers. Each layer contains:
+\begin{itemize}
+    \item An $RX$ and an $RZ$ gate on every qubit.
+    \item An alternating chain of CNOT and CZ gates between
+    neighboring qubits.
+\end{itemize}
+
+The total number of gates is therefore:
+
+\[
+\boxed{m=n+L(3n-1)}
+\]
+
+For example, with $n=2$ and $L=2$, the circuit contains
+$m=12$ gates (Figure~\ref{fig:example-circuit}, Appendix~\ref{app:figs}).
+
+After simulation, the program computes the state-vector norm
+(which should remain equal to $1$) and the expectation value
+$\langle Z_0\rangle$.
+
+This layered circuit is inspired by parameterized quantum circuits
+used in variational algorithms. The initial configuration uses
+$n=22$ qubits and $L=20$ layers, with larger problem sizes tested
+to evaluate scalability.
+
+% ================================================================
+\section{Underlying Algorithm}
+% ================================================================
+
+\subsection{State-vector representation}
+
+An $n$-qubit system is represented by a state vector containing
+$N=2^n$ complex amplitudes:
+
+\[
+|\psi\rangle=\sum_{i=0}^{N-1}a_i|i\rangle.
+\]
+
+The simulation starts in the computational basis state
+$|00\ldots0\rangle$, meaning $a_0=1$ and all other amplitudes
+are initially zero.
+
+\subsection{Gate application}
+
+The algorithm applies each gate directly to the state vector,
+without constructing the full $2^n\times 2^n$ matrix.
+
+For a single-qubit gate targeting qubit $t$, amplitudes are
+grouped into $N/2$ independent pairs whose indices differ
+only at bit position $t$:
+
+\[
+i_1=i_0+2^t.
+\]
+
+For a gate matrix
+$U=\begin{pmatrix}u_0&u_1\\u_2&u_3\end{pmatrix}$,
+each pair is updated as follows:
+
+\[
+\begin{pmatrix}
+a'_{i_0}\\
+a'_{i_1}
+\end{pmatrix}
+=
+U
+\begin{pmatrix}
+a_{i_0}\\
+a_{i_1}
+\end{pmatrix}.
+\]
+
+Controlled gates operate on $N/4$ independent groups of
+amplitudes. CNOT exchanges the amplitudes associated with
+control bit $1$ and opposite target-bit values, whereas CZ
+changes the sign of the amplitude for which both bits are $1$.
+
+\subsection{Index generation}
+
+To identify the amplitudes processed by each work item, the
+algorithm generates base indices by inserting zero bits at
+the target positions. For a single-qubit gate targeting bit $t$:
+
+\[
+i_0=((p\land\neg mask)\ll1)\lor(p\land mask),
+\qquad mask=2^t-1.
+\]
+
+For two-qubit gates, this operation is performed at both
+target positions, allowing the corresponding amplitude groups
+to be identified without explicitly storing them.
+
+\subsection{Observables and correctness}
+
+After applying all circuit gates, the simulator computes:
+
+\[
+\text{norm}=\sum_{i=0}^{N-1}|a_i|^2,
+\]
+
+\[
+\langle Z_0\rangle=
+\sum_{i=0}^{N-1}(-1)^{i\bmod 2}|a_i|^2.
+\]
+
+The norm should remain equal to $1$, providing a numerical
+correctness check. The expectation value $\langle Z_0\rangle$
+serves as an additional measure for comparing the sequential
+and parallel implementations.
+
+\subsection{Numerical example on how to apply a gate}
+
+For $n=2$, the initial state is $|\psi_0\rangle=|00\rangle=\begin{pmatrix}1&0&0&0\end{pmatrix}^{T}$.
+Applying $H$ to $q_0$ gives $(I\otimes H)|00\rangle=\frac{1}{\sqrt{2}}\begin{pmatrix}1&0&1&0\end{pmatrix}^{T}$, and applying $H$ to $q_1$ then yields
+\[
+|\psi_1\rangle=(H\otimes H)|00\rangle=\frac{1}{2}\begin{pmatrix}1&1&1&1\end{pmatrix}^{T},
+\qquad
+\|\psi_1\|^2=\sum_{i=0}^{3}|a_i|^2=4\left|\tfrac{1}{2}\right|^2=1.
+\]
+
+% ================================================================
+\section{Sequential Pseudo-code}
+% ================================================================
+
+The sequential simulator initializes the state vector, applies the
+circuit gates in order, and computes the final observables.
+The following algorithms describe its main operations.
+
+\subsection{Main Simulation Procedure}
+
+\begin{algorithm}[H]
+\caption{Sequential State-Vector Simulation}
+\begin{algorithmic}[1]
+\Require Number of qubits $n$, circuit depth $L$
+\Ensure Execution time, state norm, and $\langle Z_0\rangle$
+
+\State $N\gets 2^n$
+\State $(G,m)\gets\Call{BuildCircuit}{n,L}$
+\State Initialize $s[0\ldots N-1]\gets 0$; $s[0]\gets 1$
+
+\For{$k=0$ to $m-1$}
+    \If{$G[k].type\in\{H,RX,RZ\}$}
+        \State \Call{Apply1Q}{$s,N,G[k]$}
+    \Else
+        \State \Call{Apply2Q}{$s,N,G[k]$}
+    \EndIf
+\EndFor
+
+\State $norm\gets 0$; $z\gets 0$
+\For{$i=0$ to $N-1$}
+    \State $p\gets |s[i]|^2$
+    \State $norm\gets norm+p$
+    \If{$i$ is even}
+        \State $z\gets z+p$
+    \Else
+        \State $z\gets z-p$
+    \EndIf
+\EndFor
+
+\State \Return $(t_1-t_0,norm,z)$
+\end{algorithmic}
+\end{algorithm}
+The \textsc{BuildCircuit} function, which only creates the gate list in $O(m)$, is given in Appendix~\ref{app:build}.
+
+\subsection{Gate-Application Functions}
+
+\paragraph{Single-qubit gates.}
+Each gate processes $N/2$ independent amplitude pairs. For a target
+qubit $t$, the corresponding indices are generated as follows:
+
+\begin{algorithm}[H]
+\caption{Apply Single-Qubit Gate}
+\begin{algorithmic}[1]
+\Function{Apply1Q}{$s,N,gate$}
+    \State $bit\gets 2^t$; $mask\gets bit-1$
+    \For{$p=0$ to $N/2-1$}
+        \State $i_0\gets ((p\land\neg mask)\ll1)\lor(p\land mask)$
+        \State $i_1\gets i_0\lor bit$
+        \State $(a,d)\gets(s[i_0],s[i_1])$
+        \State $s[i_0]\gets u_0a+u_1d$
+        \State $s[i_1]\gets u_2a+u_3d$
+    \EndFor
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Two-qubit gates.}
+Controlled gates process $N/4$ independent amplitude groups.
+CNOT and CZ are implemented through direct amplitude operations,
+avoiding general matrix multiplication.
+
+\begin{algorithm}[H]
+\caption{Apply Two-Qubit Gate}
+\begin{algorithmic}[1]
+\Function{Apply2Q}{$s,N,gate$}
+    \State $lo\gets\min(c,t)$; $hi\gets\max(c,t)$
+    \State $m_{lo}\gets 2^{lo}-1$; $m_{hi}\gets 2^{hi}-1$
+    \State $cb\gets 2^c$; $tb\gets 2^t$
+
+    \For{$p=0$ to $N/4-1$}
+        \State $x\gets ((p\land\neg m_{lo})\ll1)\lor(p\land m_{lo})$
+        \State $x\gets ((x\land\neg m_{hi})\ll1)\lor(x\land m_{hi})$
+        \State $i_{10}\gets x\lor cb$
+        \State $i_{11}\gets x\lor cb\lor tb$
+        \If{$gate.type=CNOT$}
+            \State Swap $s[i_{10}]$ and $s[i_{11}]$
+        \Else
+            \State $s[i_{11}]\gets-s[i_{11}]$
+        \EndIf
+    \EndFor
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+% ================================================================
+\section{Hotspot Identification and Parallelization Potential}
+% ================================================================
+
+The sequential algorithm consists of several computational stages,
+but they do not contribute equally to its execution cost. Identifying
+the most time-consuming stages is essential to determine where
+parallelization can provide the greatest performance improvement.
+
+\subsection{Identification of the Computational Hotspot}
+
+The computational workload of the simulator can be divided into
+the following stages:
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{l c X}
+\toprule
+\textbf{Stage} & \textbf{Workload} &
+\textbf{Computational characteristics}\\
+\midrule
+Circuit construction & $O(m)$ &
+Creation of the gate descriptions.\\
+
+State initialization & $O(N)$ &
+One-time initialization of the state vector.\\
+
+Single-qubit gates & $m_1N/2$ &
+Repeated updates of independent amplitude pairs.\\
+
+Two-qubit gates & $m_2N/4$ &
+Repeated operations on independent amplitude groups.\\
+
+Final reduction & $O(N)$ &
+Computation of the norm and expectation value.\\
+\bottomrule
+\end{tabularx}
+\caption{Main computational stages and their workloads.}
+\end{table}
+
+Here, $m_1$ and $m_2$ denote the numbers of single- and two-qubit
+gates, respectively, and $N=2^n$ is the number of state-vector
+amplitudes.
+
+For the configuration $n=22$ and $L=20$:
+
+\[
+N=2^{22}=4,194,304,
+\qquad m=1322.
+\]
+
+The circuit contains $902$ single-qubit gates and $420$ two-qubit
+gates. Each single-qubit gate processes
+
+\[
+\frac{N}{2}=2,097,152
+\]
+
+independent amplitude pairs, whereas each two-qubit gate processes
+
+\[
+\frac{N}{4}=1,048,576
+\]
+
+independent amplitude groups.
+
+Consequently, the total number of work-item updates across all
+gate applications is
+
+\[
+902\frac{N}{2}+420\frac{N}{4}
+=
+\boxed{2,332,033,024}.
+\]
+
+These figures suggest that gate execution represents the main
+computational workload. To verify this experimentally, we performed
+a profiling analysis of the sequential implementation.
+
+\subsection{Profiling Methodology}
+
+We used NVIDIA Nsight Systems with NVTX instrumentation to identify
+and measure the execution time of the different stages of the
+sequential simulator.
+
+NVTX annotations were added around the main computational phases:
+circuit construction, state-vector allocation, state initialization,
+single-qubit gate execution, two-qubit gate execution, final reduction,
+and memory cleanup.
+
+Each region was labeled so that Nsight Systems could distinguish its execution time; the report was processed with \texttt{nvtx\_sum} (cumulative duration, occurrences, average duration and percentage of annotated time). The experiment used $n=22$ qubits and $L=20$ layers.
+
+\subsection{Profiling Results and Analysis}
+
+The profiling results are summarized in
+Figure~\ref{fig:nvtx-results} (Appendix~\ref{app:figs}).
+
+As shown in Figure~\ref{fig:nvtx-results}, single-qubit gates
+account for $81.8\%$ of the total annotated execution time,
+while two-qubit gates account for $17.9\%$. Together, they
+represent approximately $99.7\%$ of the profiled execution time.
+
+This confirms that gate application is the dominant computational
+hotspot. In contrast, initialization, final reduction, circuit
+construction, and memory management have a negligible contribution.
+
+These results experimentally justify focusing the parallelization
+effort on the single- and two-qubit gate functions.
+
+\subsection{Parallelization Potential}
+
+The identified hotspot provides substantial data-level parallelism:
+
+\begin{itemize}
+    \item Each amplitude pair or group is independent of the others
+    within the same gate.
+    \item Different work items access disjoint state-vector elements,
+    avoiding write conflicts during gate execution.
+    \item The large number of work items provides sufficient
+    parallelism to distribute the computation across multiple
+    CPU threads.
+\end{itemize}
+
+However, the gates themselves must remain sequential because each
+gate operates on the state produced by its predecessor. Therefore,
+parallelization is applied \textbf{within each gate function},
+rather than across the circuit's gate sequence.
+
+The profiling results justify prioritizing these kernels:
+optimizing them targets nearly all of the measured computational
+cost. Initialization and final reduction can also benefit from
+parallel execution, but their smaller contribution makes them
+secondary optimization targets.
+
+\subsection{Expected Performance Constraints}
+
+The parallel implementation may be limited by \textbf{synchronization} (a barrier after each gate), \textbf{memory bandwidth} (the whole state vector is read and written by every gate), \textbf{memory access patterns} (the stride depends on the target qubit and affects cache efficiency) and \textbf{scheduling overhead} (particularly for dynamic strategies). These constraints are detailed in Table~\ref{tab:challenges}. Consequently, the single- and two-qubit gate kernels are selected as the main targets for parallelization.
+
+% ================================================================
+\section{Parallelisation Strategy}
+% ================================================================
+
+Based on the profiling results, single-qubit and two-qubit gate applications (about $99.7\%$ of the annotated time) are the targets of the parallelization. Circuit construction, memory allocation, state initialization, final reduction and cleanup are kept sequential because their contribution is negligible.
+
+\subsection{Parallelization Approach}
+
+The simulator uses POSIX threads (Pthreads) and a shared-memory model. All threads access the same state vector, while each thread is assigned a distinct portion of the workload.
+
+For a state vector containing $N=2^n$ complex amplitudes, the independent work items are:
+
+\begin{itemize}
+    \item \textbf{Single-qubit gates:} $N/2$ independent amplitude pairs are processed.
+    \item \textbf{Two-qubit gates:} $N/4$ independent amplitude groups are processed.
+\end{itemize}
+
+The work items are distributed among $T$ threads. Each thread applies the gate to its assigned portion using the \texttt{apply\_range()} function.
+
+For example, in the static scheduling strategy, the workload is partitioned as shown in Listing~\ref{lst:static} (Appendix~\ref{app:code}). Here, \texttt{items} represents the total number of independent work items, while \texttt{tid} and \texttt{T} denote the thread identifier and total number of threads, respectively.
+
+The threads operate on disjoint amplitude pairs or groups, ensuring that no two threads write to the same amplitudes during a gate application.
+
+An important constraint is that the gates themselves cannot be executed concurrently. Gate $k+1$ depends on the state produced by gate $k$. Therefore, the original circuit order is preserved, and parallelism is exploited only within each gate.
+
+\subsection{Scheduling Strategies}
+
+To investigate the impact of workload distribution on performance, three scheduling strategies are implemented and compared.
+
+\paragraph{Static Scheduling}
+
+The workload is divided into fixed, contiguous portions before execution. Each thread receives its assigned range based on its identifier (Listing~\ref{lst:static}).
+
+This strategy has low scheduling overhead because work assignment is performed using simple arithmetic operations. It is particularly suitable when the work items have similar computational costs.
+
+\paragraph{Dynamic Scheduling with Mutex}
+
+In this approach, work is distributed dynamically in chunks. Threads repeatedly request a new portion of the workload from a shared counter.
+
+A mutex protects the counter to prevent multiple threads from acquiring overlapping portions (Listing~\ref{lst:mutex}).
+
+This strategy provides flexible workload distribution, although concurrent access to the shared counter introduces synchronization overhead.
+
+\paragraph{Dynamic Scheduling with Atomic Operations}
+
+The third strategy also uses dynamic chunks, but replaces the mutex-protected counter with an atomic fetch-and-add operation (Listing~\ref{lst:atomic}).
+
+The atomic operation ensures that each thread obtains a distinct chunk without explicitly acquiring a mutex.
+
+This approach is intended to reduce the overhead associated with mutex contention. However, its effectiveness depends on the workload and the selected chunk size.
+
+\subsection{Task Diagram}
+
+Figure~\ref{fig:task-diagram} illustrates the execution flow of the implemented parallel simulator. It distinguishes the sequential operations from the parallel gate-processing phase and shows how synchronization preserves the circuit's execution order.
+
+\begin{figure}[H]
+\centering
+\resizebox{0.62\textwidth}{!}{%
+\begin{tikzpicture}[
+    seqn/.style={
+        draw=black!65, fill=gray!12, rounded corners=3pt,
+        minimum width=10cm, minimum height=0.75cm,
+        align=center, font=\small
+    },
+    worker/.style={
+        draw=blue!60!black, fill=blue!8, rounded corners=3pt,
+        minimum width=3.6cm, minimum height=0.85cm,
+        align=center, font=\footnotesize
+    },
+    barrier/.style={
+        draw=red!70!black, fill=red!12, thick,
+        minimum width=12.6cm, minimum height=0.6cm,
+        align=center, font=\small\bfseries
+    },
+    shared/.style={
+        draw=green!40!black, fill=green!8, rounded corners=3pt,
+        minimum width=12.6cm, minimum height=0.8cm,
+        align=center, font=\small
+    },
+    arrow/.style={-{Stealth[length=2mm]}, thick}
+]
+
+% ---------- Sequential part before the threads exist ----------
+\node[seqn] (setup) at (0,0) {
+    \textbf{Sequential preparation (main thread only)}\\
+    Circuit construction, memory allocation and state initialization
+};
+\node[seqn] (threads) at (0,-1.35) {
+    \textbf{Thread creation and release}\\
+    Main thread acts as worker 0; $T-1$ workers are created,
+    then released together to start the gate loop
+};
+\draw[arrow] (setup) -- (threads);
+
+% ---------- Parallel loop over gates ----------
+\draw[dashed, thick, rounded corners=6pt, fill=yellow!6]
+    (-6.9,-2.35) rectangle (7.9,-7.2);
+\node[font=\small\bfseries] at (-2.2,-2.6) {for $k=0,\dots,m-1$};
+
+\node[worker] (g0) at (-4.4,-3.65) {\textbf{Thread 0}\\ Work items of gate $k$};
+\node[worker] (g1) at (0,-3.65)    {\textbf{Thread 1}\\ Work items of gate $k$};
+\node[worker] (g2) at (4.4,-3.65)  {\textbf{Thread $T-1$}\\ Work items of gate $k$};
+\node at (2.2,-3.65) {$\cdots$};
+\foreach \i in {0,1,2}
+    \draw[arrow] (threads.south -| g\i.north) -- (g\i.north);
+
+\node[shared] (state) at (0,-5.15) {
+    \textbf{Shared state vector}\\
+    Threads update disjoint amplitude pairs or groups (no lock on the vector)
+};
+\foreach \i in {0,1,2}
+    \draw[<->, green!40!black, thick] (g\i.south) -- (g\i.south |- state.north);
+
+\node[barrier] (gatebar) at (0,-6.5) {
+    Barrier after each gate: all threads must finish gate $k$
+};
+\foreach \i in {0,1,2}
+    \draw[arrow] (state.south -| g\i.south) -- (gatebar.north -| g\i.south);
+
+\draw[arrow] (gatebar.east) -- ++(0.75,0) -- ++(0,3.6) -- ++(-0.75,0);
+\node[font=\small, rotate=90] at (7.5,-4.7) {Next gate $k+1$};
+
+% ---------- Sequential part after the gates ----------
+\node[seqn] (join) at (0,-8.05) {
+    \textbf{Thread joining}\\
+    Workers exit after the last barrier; main thread joins them
+};
+\draw[arrow] (gatebar.south) -- (join.north);
+
+\node[seqn] (reduce) at (0,-9.4) {
+    \textbf{Sequential final reduction}\\
+    Main thread computes norm and $\langle Z_0\rangle$ over all $N$ amplitudes
+};
+\node[seqn] (cleanup) at (0,-10.75) {
+    \textbf{Sequential cleanup}\\
+    Destroy barrier, mutexes and condition variable; free memory
+};
+\draw[arrow] (join) -- (reduce);
+\draw[arrow] (reduce) -- (cleanup);
+
+\end{tikzpicture}%
+}
+\caption{Execution flow of the parallel simulator. Circuit construction,
+memory allocation, state initialization, the final reduction and cleanup are
+sequential; only the gate applications are executed by the $T$ threads, with a
+barrier after every gate.}
+\label{fig:task-diagram}
+\end{figure}
+For dynamic scheduling, the fixed workload ranges shown in the diagram are replaced by dynamically requested chunks. The synchronization mechanism between consecutive gates remains unchanged.
+
+\subsection{Communication and Synchronization}
+
+The implementation follows a shared-memory communication model. All threads access the same state vector and gate list, avoiding explicit data transfer between processes.
+
+The main synchronization mechanisms are:
+
+\begin{itemize}
+    \item \textbf{Barriers:} An initial barrier ensures that all workers are ready before gate execution. An additional barrier is performed after each gate to preserve the dependency between consecutive gates. Thus, the implementation uses $m+1$ barrier operations per thread.
+    
+    \item \textbf{Dynamic scheduling counters:} Mutex locks or atomic operations are used to coordinate access to the shared work counter. These mechanisms are required only for the corresponding dynamic scheduling strategies.
+    
+    \item \textbf{Thread joining:} After gate execution, the main thread calls \texttt{pthread\_join()} to wait for all worker threads before performing the final reduction.
+\end{itemize}
+
+Since the state vector is shared, no explicit communication is required to transfer intermediate gate results. The barriers provide the necessary synchronization and ensure that all threads observe the completed state before proceeding to the next gate.
+
+\subsection{Parallelization Challenges and Potential Performance Limitations}
+
+Although the gate applications expose a large amount of data parallelism, several factors can limit the performance improvement.
+
+\begin{table}[H]
+\centering
+\caption{Main parallelization challenges and adopted solutions}\label{tab:challenges}
+\footnotesize
+\begin{tabularx}{\textwidth}{p{2.8cm} X X}
+\toprule
+\textbf{Challenge} & \textbf{Why it matters} & \textbf{How it is handled}\\
+\midrule
+
+Gate dependencies &
+Gate $k+1$ must operate on the state produced by gate $k$. &
+The original gate order is preserved, with a barrier after every gate.\\
+
+Race conditions &
+Two threads must not modify the same amplitudes. &
+The work items are partitioned into disjoint ranges.\\
+
+Load balancing &
+Uneven workload distribution can leave some threads idle. &
+Static and dynamic scheduling strategies are implemented and compared.\\
+
+Synchronization overhead &
+Repeated barriers and dynamic work assignment introduce additional overhead. &
+Persistent threads are reused, and atomic scheduling is evaluated as an alternative to mutex-based scheduling.\\
+
+Memory bandwidth &
+The gate kernels repeatedly read and write a large state vector. Performance may become limited by memory bandwidth. &
+Different problem sizes and thread counts are evaluated to observe scalability.\\
+
+Thread oversubscription &
+Using more threads than the available logical processors may increase scheduling overhead. &
+Thread counts are varied to identify the most effective configuration.\\
+
+Chunk size selection &
+Small chunks increase scheduling operations, while large chunks reduce scheduling flexibility. &
+Different chunk sizes are tested for both dynamic scheduling strategies.\\
+
+\bottomrule
+\end{tabularx}
+\end{table}
+These limitations motivate the experimental comparison of scheduling strategies, thread counts, and chunk sizes presented in the following section.
+% ================================================================
+\section{Parallel Implementation}
+% ================================================================
+
+The strategy above is implemented with Pthreads (key snippets in Appendix~\ref{app:code}). Persistent threads are created once (the main thread acts as worker~0, the others are created with \texttt{pthread\_create()}); each runs the loop over the $m$ gates, obtains its work items (static range, Listing~\ref{lst:static}, or chunk from the mutex/atomic counter, Listings~\ref{lst:mutex}--\ref{lst:atomic}), calls \texttt{apply\_range()} on disjoint amplitudes, then waits at \texttt{pthread\_barrier\_wait()} (Listing~\ref{lst:barrier}). Initialization (Listing~\ref{lst:init}) and the final reduction of the norm and $\langle Z_0\rangle$ (Listing~\ref{lst:reduce}) remain sequential in the main thread, after \texttt{pthread\_join()} for the latter.
+
+The execution time is measured around the complete gate-processing loop (Listing~\ref{lst:timing}), excluding initialization, thread creation, final reduction and cleanup; the same scope is used in the sequential implementation for a fair comparison. The parallel time is $T_p=t_1-t_0$, which allows the speedup and efficiency to be evaluated independently of initialization and result computation.
+
+% ================================================================
+\section{Experimental Evaluation}
+
+\subsection{Experimental setup}
+
+All measurements were produced by the Python script \texttt{bench.py},
+which compiles both programs, runs every configuration, and exports the
+results to CSV files and plots. Each configuration is executed
+\textbf{10 times} and the \textbf{mean wall-clock time} is reported
+(the standard deviation is stored in the CSV files). The measured time is the
+gate-application phase only (it starts after all threads are ready and ends
+after the barrier of the last gate), for both the sequential and the parallel versions. Screenshots of the compilation and of the executions are provided
+in Appendix~\ref{app:proof}.
+
+\begin{table}[H]
+\centering
+\caption{Test platform and experimental parameters}
+\footnotesize
+\begin{tabularx}{\textwidth}{l X}
+\toprule
+\textbf{Item} & \textbf{Value}\\
+\midrule
+Processor & \textit{[model, physical cores, 12 logical processors]}\\
+Memory & \textit{[RAM size and type]}\\
+Operating system & \textit{[Windows version]}, MinGW-w64 (UCRT64)\\
+Compilation & \texttt{gcc -O3 -march=native -pthread}\\
+Circuit & $L=20$ layers, identical gates in every run\\
+Problem sizes & $n\in\{16,18,20,22,24,26\}$, i.e.\ $N=2^n$ amplitudes
+(1~MiB to 1~GiB)\\
+Thread counts & $T\in\{2,4,6,8,12,16\}$\\
+Repetitions & 10 runs per configuration, arithmetic mean\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Performance metrics}
+
+\textbf{Execution time} is the mean wall time of the gate loop, in
+milliseconds. The \textbf{speedup}
+\[
+S(T)=\frac{T_{\mathrm{seq}}}{T_{\mathrm{par}}(T)}
+\]
+where $T_{\mathrm{seq}}$ is the time of the plain sequential program for the
+same $n$, and $T_{\mathrm{par}}(T)$ the time of the parallel program with $T$
+threads. For the dynamic strategies, the speedup is also computed against the
+sequential program.
+
+\textbf{Numerical correctness.} The norm (which must be $1$) and
+$\langle Z_0\rangle$ printed by each parallel run are compared with those of
+the sequential program, to confirm that parallelization does not change the
+result (differences of the order of $10^{-15}$ may appear because the
+amplitudes are summed in a different order).
+
+\subsection{Experiment 1: sequential vs.\ parallel, thread scaling}
+
+\paragraph{Objective.}
+Measure the gain obtained by the parallel program over the sequential one as
+the number of threads grows, and how this gain depends on the problem size.
+
+\paragraph{Protocol.}
+For each $n$, the sequential program is run first, then the parallel program
+with the \texttt{static} strategy for each value of $T$.
+Table~\ref{tab:exp1-time} gives the execution times and
+Table~\ref{tab:exp1-speedup} the corresponding speedup and efficiency.
+The $T=16$ configuration deliberately exceeds the 12 logical processors of the
+machine, in order to observe the effect of oversubscription.
+
+\begin{table}[H]
+\centering
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{c c c c c c c c c}
+\toprule
+$n$ & $N=2^n$ & Seq. & $T=2$ & $T=4$ & $T=6$ & $T=8$ & $T=12$ & $T=16$\\
+\midrule
+16 & $2^{16}$ & 54.0 & 37.4 & 41.1 & 35.8 & 35.1 & 37.0 & 41.3\\
+18 & $2^{18}$ & 276.6 & 163.9 & 146.2 & 114.3 & 123.6 & 88.4 & 101.1\\
+20 & $2^{20}$ & 1390.1 & 867.2 & 722.7 & 626.8 & 569.9 & 610.9 & 695.2\\
+22 & $2^{22}$ & 6647.3 & 23648.3 & 7040.8 & 6387.4 & 6864.4 & 7100.8 & 8358.8\\
+\bottomrule
+\end{tabular}
+\caption{Experiment 1: average execution time (ms), static scheduling}
+\label{tab:exp1-time}
+\end{table}
+
+\begin{table}[H]
+\centering
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{c c c c c c c}
+\toprule
+$n$ & $T=2$ & $T=4$ & $T=6$ & $T=8$ & $T=12$ & $T=16$\\
+\midrule
+16 & 1.44 (72.2\%) & 1.31 (32.8\%) & 1.51 (25.1\%) & 1.54 (19.2\%) & 1.46 (12.2\%) & 1.31 (8.2\%)\\
+18 & 1.69 (84.4\%) & 1.89 (47.3\%) & 2.42 (40.3\%) & 2.24 (28.0\%) & 3.13 (26.1\%) & 2.74 (17.1\%)\\
+20 & 1.60 (80.1\%) & 1.92 (48.1\%) & 2.22 (37.0\%) & 2.44 (30.5\%) & 2.28 (19.0\%) & 2.00 (12.5\%)\\
+22 & 0.28 (14.1\%) & 0.94 (23.6\%) & 1.04 (17.3\%) & 0.97 (12.1\%) & 0.94 (7.8\%) & 0.80 (5.0\%)\\
+\bottomrule
+\end{tabular}
+\caption{Experiment 1: speedup $S(T)$ and, in brackets, efficiency $E(T)$}
+\label{tab:exp1-speedup}
+\end{table}
+
+\paragraph{Analysis.}
+
+For $n=16$, the parallel implementation provides a relatively modest
+improvement, with a maximum speedup of $1.54$ using eight threads.
+The performance does not increase consistently with the number of
+threads, suggesting that thread management and synchronization overhead (mainly
+because we have a synchronization after each gate) limit the benefits of parallelization
+for small problem sizes.
+
+For $n=18$, the improvement becomes more significant. The speedup
+reaches $3.13$ with twelve threads, reducing the mean execution time
+from $276.6$ ms to $88.4$ ms. This indicates that the workload is
+large enough to benefit more effectively from parallel execution.
+
+For $n=20$, the best performance is obtained with eight threads,
+achieving a speedup of $2.44$. Beyond this point, execution time
+increases, reaching $695.2$ ms with sixteen threads. This suggests
+that adding more threads does not necessarily improve performance,
+as synchronization overhead and competition for shared hardware
+resources (namely memory) can offset the benefits of additional parallelism.
+
+The results for $n=22$ show a significant performance degradation.
+The best speedup is only $1.04$, obtained with six threads, while
+configurations using eight, twelve and sixteen threads are slower
+than the sequential implementation.
+
+Overall, the results show that the effectiveness of parallelization
+depends strongly on the problem size and the number of threads.
+For smaller workloads, synchronization and thread-management
+overheads have a greater relative impact. For larger workloads,
+memory bandwidth limitations and resource contention may become
+more significant.
+
+Finally, increasing the number of threads from twelve to sixteen does not lead to a consistent performance improvement, even though the machine provides twelve logical processors. In fact, the results show that using sixteen threads can increase execution time due to additional scheduling and synchronization overhead, as well as competition for shared hardware resources. This illustrates an important limitation of parallel scalability: increasing the number of software threads does not necessarily provide additional computational resources or improve performance. Beyond a certain point, the overhead introduced by additional threads may outweigh the benefits of parallel execution.
+
+\subsection{Experiment 2: parallelization strategies}
+
+\paragraph{Objective.}
+Compare three ways of distributing the work items of a gate among the
+threads:
+\begin{itemize}
+    \item \textbf{Static:} each thread receives one contiguous block of
+    items, fixed in advance; no scheduling cost.
+    \item \textbf{Dynamic with mutex:} threads repeatedly take the next
+    chunk of items from a shared counter protected by a mutex.
+    \item \textbf{Dynamic with atomic:} same scheme, but the counter is
+    advanced with a lock-free atomic fetch-and-add.
+\end{itemize}
+
+\paragraph{Protocol.}
+The problem size is fixed to $n=22$ ($L=20$) and the thread count is varied
+over $T\in\{2,4,8,12\}$. For both dynamic strategies the chunk size is varied
+over 256, 1024, 4096, 16384 and 65536 items, to expose the trade-off
+between scheduling overhead (small chunks mean many counter updates) and load
+imbalance at the end of each gate (large chunks). All speedups are relative
+to the sequential program at $n=22$.
+
+\begin{table}[H]
+\centering
+\caption{Experiment 2: mean time in ms and, in brackets, speedup ($n=22$)}
+\label{tab:exp2}
+\footnotesize
+\begin{tabular}{l r c c c c}
+\toprule
+\textbf{Strategy} & \textbf{Chunk} & $T=2$ & $T=4$ & $T=8$ & $T=12$\\
+\midrule
+Static & --- & & & &\\
+\midrule
+Mutex  & 256   & & & &\\
+Mutex  & 1024  & & & &\\
+Mutex  & 4096  & & & &\\
+Mutex  & 16384 & & & &\\
+Mutex  & 65536 & & & &\\
+\midrule
+Atomic & 256   & & & &\\
+Atomic & 1024  & & & &\\
+Atomic & 4096  & & & &\\
+Atomic & 16384 & & & &\\
+Atomic & 65536 & & & &\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Analysis.}
+\textit{A priori, for the second experiment, dynamic scheduling will not offer any additional improvement, as the loads are already balanced (all work items perform the same operations on disjoint data). It could even add overhead due to the synchronization on the shared counter.}
+
+\textit{[To be written from the measurements. Discuss: (i) static versus the best dynamic configuration, noting that all work items cost the same, so dynamic scheduling has little imbalance to correct; (ii) mutex versus atomic, especially with small chunks and many threads; (iii) the best chunk size and why very small and very large chunks are worse.]}
+
+\subsection{Plots and Nsight Systems Profiling}
+
+The two most relevant plots are given in Appendix~\ref{app:plots}: the speedup of Experiment 1 for every problem size (Figure~\ref{fig:speedup-all}) and the comparison of static scheduling with the best mutex and atomic configurations of Experiment 2 (Figure~\ref{fig:strategies}). The Nsight Systems timelines (sequential, four threads static, eight threads static, and four threads dynamic) are given in Appendix~\ref{app:nsys}.
+
+\label{endmain}
+
+% ================================================================
+% APPENDICES (not counted in the 10-page limit)
+% ================================================================
+\clearpage
+\appendix
+
+\section{Source Code Repository}\label{app:repo}
+
+The complete source code (sequential and parallel simulators, \texttt{bench.py} benchmark script, and raw CSV results) is available on GitHub:
+
+\begin{center}
+\url{https://github.com/YOUR-USERNAME/YOUR-REPO}
+\end{center}
+
+\section{Circuit Construction Pseudo-code}\label{app:build}
+
+\begin{algorithm}[H]
+\caption{Build Circuit}
+\begin{algorithmic}[1]
+\Function{BuildCircuit}{$n,L$}
+    \State $m\gets 0$
+    \For{$q=0$ to $n-1$}
+        \State \Call{AddGate}{$G,m,H,q$}
+    \EndFor
+
+    \For{$l=0$ to $L-1$}
+        \For{$q=0$ to $n-1$}
+            \State \Call{AddGate}{$G,m,RX,q,0.1(q+1)+0.01l$}
+        \EndFor
+        \For{$q=0$ to $n-1$}
+            \State \Call{AddGate}{$G,m,RZ,q,0.2(l+1)$}
+        \EndFor
+        \For{$q=0$ to $n-2$}
+            \If{$q$ is odd}
+                \State \Call{AddGate}{$G,m,CZ,q,q+1$}
+            \Else
+                \State \Call{AddGate}{$G,m,CNOT,q,q+1$}
+            \EndIf
+        \EndFor
+    \EndFor
+    \State \Return $(G,m)$
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+
+\section{Key Code Snippets}\label{app:code}
+
+\begin{lstlisting}[language=C,caption={Static scheduling: contiguous range per thread.},label={lst:static}]
+size_t b = items * tid / T;
+size_t e = items * (tid + 1) / T;
+
+if (b < e)
+    apply_range(s, gt, b, e);
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Dynamic scheduling with mutex.},label={lst:mutex}]
+pthread_mutex_lock(&sh->mtx);
+
+b = sh->counter[k];
+
+if (b < items)
+    sh->counter[k] =
+        b + (items - b < ck ? items - b : ck);
+
+pthread_mutex_unlock(&sh->mtx);
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Dynamic scheduling with atomic fetch-and-add.},label={lst:atomic}]
+b = __atomic_fetch_add(
+    &sh->counter[k],
+    ck,
+    __ATOMIC_RELAXED
+);
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Barrier after each gate.},label={lst:barrier}]
+pthread_barrier_wait(&sh->bar);
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Sequential initialisation of the state vector.},label={lst:init}]
+for (size_t i = 0; i < N; i++)
+    sh.s[i] = 0.0;
+
+sh.s[0] = 1.0;
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Sequential final reduction (norm and $\langle Z_0\rangle$).},label={lst:reduce}]
+for (size_t i = 0; i < N; i++) {
+    double re = creal(sh.s[i]);
+    double im = cimag(sh.s[i]);
+    double p = re * re + im * im;
+
+    nrm += p;
+    z += (i & 1) ? -p : p;
+}
+\end{lstlisting}
+
+\begin{lstlisting}[language=C,caption={Execution time measurement around the gate loop.},label={lst:timing}]
+if (tid == 0)
+    sh->t0 = now();
+
+/* Sequentially ordered parallel gate execution */
+
+for (int k = 0; k < sh->m; k++) {
+    /* Work distribution and gate application */
+    /* Synchronization between consecutive gates */
+}
+
+if (tid == 0)
+    sh->t1 = now();
+\end{lstlisting}
+
+\section{Proof of Execution}\label{app:proof}
+
+\begin{figure}[H]
+\centering
+\fig[0.95\textwidth]{proof-compilation.png}
+\caption{Terminal screenshot: compilation of the sequential and parallel programs.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\fig[0.95\textwidth]{proof-execution.png}
+\caption{Terminal screenshot: execution of the tests with the measured execution times.}
+\end{figure}
+
+\section{Figures}\label{app:figs}
+
+\begin{figure}[H]
+    \centering
+    \fig[0.55\textwidth]{simulated-qcircuit.png}
+    \caption{Example of the two-qubit quantum circuit with two layers ($n=2$, $L=2$).}
+    \label{fig:example-circuit}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fig{nvtx-results.png}
+    \caption{NVTX profiling summary generated by NVIDIA Nsight Systems
+    for the sequential simulator ($n=22$, $L=20$).}
+    \label{fig:nvtx-results}
+\end{figure}
+
+\section{Plots}\label{app:plots}
+
+\begin{figure}[H]
+\centering
+\fig[0.8\textwidth]{benchmarks/plots/speedup_all.png}
+\caption{Experiment 1: speedup against the number of threads for every problem size (static scheduling), with the ideal speedup and the 12 logical processors of the machine as references.}
+\label{fig:speedup-all}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\fig[0.8\textwidth]{benchmarks/plots/strategies_vs_threads.png}
+\caption{Experiment 2 ($n=22$): speedup of static scheduling against the best mutex and the best atomic dynamic configuration for each thread count; the best chunk size is indicated above each bar.}
+\label{fig:strategies}
+\end{figure}
+
+\section{Nsight Systems Timelines}\label{app:nsys}
+
+\begin{figure}[H]
+    \centering
+    \fig{nsys-sequential.png}
+    \caption{Nsight Systems execution timeline of the sequential
+simulator ($n=22$, $L=20$).}
+\label{fig:nsys-sequential}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fig{nsys-parallel-static4.png}
+    \caption{Nsight Systems execution timeline of the parallel
+simulator using four threads with static scheduling
+($n=22$, $L=20$).}
+    \label{fig:nsys-static4}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fig{nsys-parallel-static8.png}
+    \caption{Nsight Systems execution timeline of the parallel
+simulator using eight threads with static scheduling
+($n=22$, $L=20$).}
+    \label{fig:nsys-static8}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \fig{nsys-parallel-dynamic4.png}
+    \caption{Nsight Systems execution timeline of the parallel
+simulator using four threads with dynamic scheduling
+($n=22$, $L=20$).}
+    \label{fig:nsys-dynamic4}
+\end{figure}
+
+% ================================================================
+\section{Alternative Parallelization Approach: Dense Gate Fusion}
+\label{app:fusion}
+% ================================================================
+
+In addition to the parallelization strategies presented in the
+main report, an alternative approach based on gate fusion was
+investigated. The objective was to reduce the number of separate
+gate applications by combining consecutive gates into larger
+operators, potentially reducing execution overhead.
+
+\subsection{Principle and Implementation}
+
+The fused simulator uses a greedy strategy to group consecutive
+gates, subject to a maximum fusion width of six qubits. A group
+of gates acting on $k$ distinct qubits is represented by a dense
+unitary matrix of dimension $2^k\times 2^k$.
+
+The fused matrix is constructed by applying the original gates
+to computational basis vectors. Its application to the state
+vector is then performed through matrix-vector multiplication:
+
+\[
+y=Ux.
+\]
+
+The resulting computation is distributed among persistent
+Pthreads workers, which process independent portions of the
+state vector.
+
+To investigate the influence of cache blocking, the matrix-vector
+multiplication was tested with four tile sizes:
+
+\[
+B\in\{8,16,32,64\}.
+\]
+
+The preprocessing time required to construct the fused operators
+and their execution time were measured separately.
+
+\subsection{Benchmark Results}
+
+The benchmark was conducted with $n=22$ qubits, $L=20$ layers
+and four worker threads. Each configuration was executed twice.
+The following table reports the final mean values generated by
+the benchmark script.
+
+\begin{table}[H]
+\centering
+\caption{Final benchmark summary: sequential, parallel and
+dense gate-fused implementations ($n=22$, $T=4$)}
+\label{tab:fusion-summary}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{c c c r r r r r r r}
+\toprule
+$n$ & $T$ & Tile &
+SEQ (s) & PAR (s) & FUSED (s) &
+Prep (s) & Total (s) &
+$S_{\mathrm{par}}$ &
+$S_{\mathrm{fused}}$ \\
+\midrule
+22 & 4 & 8  & 8.051 & 5.885 & 19.334 & 0.0135 & 19.347 & 1.368 & 0.416\\
+22 & 4 & 16 & 8.051 & 5.885 & 19.172 & 0.0141 & 19.186 & 1.368 & 0.420\\
+22 & 4 & 32 & 8.051 & 5.885 & 20.002 & 0.0143 & 20.016 & 1.368 & 0.403\\
+22 & 4 & 64 & 8.051 & 5.885 & 18.366 & 0.0146 & 18.380 & 1.368 & 0.438\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Here, $S_{\mathrm{par}}=T_{\mathrm{seq}}/T_{\mathrm{par}}$
+and $S_{\mathrm{fused}}=T_{\mathrm{seq}}/T_{\mathrm{fused}}$.
+A value below one indicates that the corresponding
+implementation is slower than the sequential baseline.
+
+\subsection{Performance Analysis}
+
+The results show that dense gate fusion does not provide a
+performance improvement for the tested configuration.
+The original parallel implementation achieves an execution
+time of $5.885$ s, whereas the fastest fused configuration
+(tile size 64) requires approximately $18.366$ s.
+
+Thus, the fused implementation is approximately $3.12$
+times slower than the original parallel implementation.
+
+The main limitation is the computational overhead introduced
+by representing groups of structured quantum gates as dense
+matrices. Although fusion reduces the number of separate
+operator applications, applying these dense matrices requires
+additional arithmetic operations and memory accesses.
+Consequently, the reduction in the number of operations does
+not translate into a reduction in execution time.
+
+Furthermore, the preprocessing stage is negligible compared
+with the execution phase, accounting for approximately $0.08\%$
+of the total runtime for tile size 64. Therefore, the main
+bottleneck is the dense matrix application rather than the
+construction of the fused operators.
+
+The tile-size comparison (Figure~\ref{fig:fusion-tiles})
+shows that tile size 64 provides the best result among the
+tested configurations. However, the differences between tile
+sizes are relatively small compared with the overall
+performance gap. Cache blocking alone is therefore
+insufficient to make this dense fusion approach competitive.
+
+Overall, this approach was not retained as the main
+parallelization strategy because its computational and
+memory-access overhead outweighs the potential benefits of
+reducing the number of gate applications. Nevertheless, it
+provides an interesting alternative for investigating the
+trade-off between operator fusion and execution efficiency
+in state-vector simulation.
+</section>
+
+
+\begin{figure}[H]
+\centering
+\fig[0.85\textwidth]{benchmarks/plots/tile_comparison.png}
+\caption{Execution-time comparison of different tile sizes
+for the dense gate-fused simulator ($n=22$, $L=20$, $T=4$).
+Lower values indicate better performance.}
+\label{fig:fusion-tiles}
+\end{figure}
+
+
+\end{document}

@@ -1,792 +1,1572 @@
-/*
- * qsim.c - Statevector quantum circuit simulator, sequential + Pthreads
- *
- * Gates     : H X Y Z RX RY RZ (single-qubit), CNOT CZ (two-qubit)
- * Schedules : seq     - sequential baseline
- *             static  - contiguous equal chunks per thread
- *             mutex   - dynamic chunks, shared counter protected by a mutex
- *             atomic  - dynamic chunks, shared counter via atomic fetch-add
- * Threads   : persistent workers (created once per run), one
- *             pthread_barrier_t wait after every gate. Thread 0 = main.
- * Reduction : norm and <Z_q> either through per-thread partial sums
- *             (cache-line padded; compile with -DNO_PAD to see false
- *             sharing) or through a mutex-protected global accumulator.
- *
- * qsim_hybrid_parallel.c additions (hybrid parallel version)
- * ------------------------------------------------
- * Gate fusion: consecutive gates acting on at most K distinct qubits are
- * multiplied into one dense 2^K x 2^K matrix, applied in a single sweep over
- * the statevector. Memory traffic per sweep is unchanged (32 B / amplitude)
- * but arithmetic grows to 8*2^K flops / amplitude, which raises the
- * arithmetic intensity from ~0.5 to ~8 flop/byte at K=5 and moves the
- * kernel from the memory-bound to the compute-bound regime.
- * Option -f K selects the fusion width (1 = off = original behaviour).
- *
- * Cache blocking: consecutive gates that only touch the low b qubits are
- * applied to one 2^b-amplitude block at a time while it stays in cache,
- * instead of sweeping the whole statevector once per gate. Same flops, far
- * fewer memory passes (and far fewer barriers). Option -B b (try 13..15).
- *
- * Build : gcc -O3 -march=native -fopenmp -pthread qsim_hybrid_parallel.c -o qsim_hybrid_parallel.exe -lm
- * Run   : ./qsim_fused -h
- */
-#define _GNU_SOURCE
-#include <complex.h>
-#include <math.h>
-#include <pthread.h>
-#include <stdint.h>
+
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
+#include <math.h>
+#include <complex.h>
+#include <pthread.h>
 #include <time.h>
-#include <unistd.h>
-#ifdef _WIN32
-#include <getopt.h>
-#include <malloc.h>
-#define aligned_alloc(al, sz) _aligned_malloc((sz), (al))
-#define aligned_free(p)       _aligned_free(p)
-#else
-#define aligned_free(p)       free(p)
-#endif
-
+#include <errno.h>
 
 typedef double complex cplx;
 
-/* ------------------------------------------------------------------ */
-/* Gates                                                               */
-/* ------------------------------------------------------------------ */
-typedef enum { G_H, G_X, G_Y, G_Z, G_RX, G_RY, G_RZ, G_CNOT, G_CZ } GateType;
+/* =========================================================
+   CONFIGURATION
+   ========================================================= */
+
+#ifndef MAX_FUSE_QUBITS
+#define MAX_FUSE_QUBITS 6
+#endif
+
+#ifndef TILE_SIZE
+#define TILE_SIZE 16
+#endif
+
+#define PI 3.14159265358979323846
+#define MAX_LOCAL_DIM (1 << MAX_FUSE_QUBITS)
+
+#if MAX_FUSE_QUBITS < 1 || MAX_FUSE_QUBITS > 10
+#error "MAX_FUSE_QUBITS must be between 1 and 10"
+#endif
+
+#if TILE_SIZE < 1
+#error "TILE_SIZE must be positive"
+#endif
+
+/* =========================================================
+   DATA STRUCTURES
+   ========================================================= */
+
+typedef enum {
+    G_H,
+    G_RX,
+    G_RZ,
+    G_CNOT
+} GateType;
 
 typedef struct {
     GateType type;
-    int t;        /* target qubit              */
-    int c;        /* control qubit (2q gates)  */
-    double theta; /* rotation angle            */
-    cplx u[4];    /* 2x2 matrix, row-major (single-qubit gates) */
+    int q0;
+    int q1;
+    double theta;
 } Gate;
 
-static void make_matrix(Gate *g)
-{
-    const double r = 1.0 / sqrt(2.0);
-    const double c = cos(g->theta / 2), s = sin(g->theta / 2);
-    switch (g->type) {
-    case G_H:  g->u[0] = r;  g->u[1] = r;  g->u[2] = r;  g->u[3] = -r; break;
-    case G_X:  g->u[0] = 0;  g->u[1] = 1;  g->u[2] = 1;  g->u[3] = 0;  break;
-    case G_Y:  g->u[0] = 0;  g->u[1] = -I; g->u[2] = I;  g->u[3] = 0;  break;
-    case G_Z:  g->u[0] = 1;  g->u[1] = 0;  g->u[2] = 0;  g->u[3] = -1; break;
-    case G_RX: g->u[0] = c;  g->u[1] = -I * s; g->u[2] = -I * s; g->u[3] = c; break;
-    case G_RY: g->u[0] = c;  g->u[1] = -s; g->u[2] = s;  g->u[3] = c;  break;
-    case G_RZ: g->u[0] = cexp(-I * g->theta / 2); g->u[1] = 0;
-               g->u[2] = 0;  g->u[3] = cexp(I * g->theta / 2); break;
-    default: break;
-    }
-}
-
-/* number of independent work items for one gate:
- * single-qubit: N/2 amplitude pairs, two-qubit: N/4 amplitude quadruples */
-static inline size_t gate_items(const Gate *g, size_t N)
-{
-    return (g->type == G_CNOT || g->type == G_CZ) ? (N >> 2) : (N >> 1);
-}
-
-/* Apply work items [b, e) of gate g to the state. Items never overlap, so
- * threads working on disjoint ranges need no locking. */
-static void apply_range(cplx *restrict s, const Gate *g, size_t b, size_t e)
-{
-    if (g->type < G_CNOT) {
-        const int t = g->t;
-        const size_t bit = (size_t)1 << t, mask = bit - 1;
-        const cplx u0 = g->u[0], u1 = g->u[1], u2 = g->u[2], u3 = g->u[3];
-        for (size_t p = b; p < e; p++) {
-            size_t i0 = ((p & ~mask) << 1) | (p & mask); /* bit t = 0 */
-            size_t i1 = i0 | bit;                        /* bit t = 1 */
-            cplx a = s[i0], d = s[i1];
-            s[i0] = u0 * a + u1 * d;
-            s[i1] = u2 * a + u3 * d;
-        }
-    } else {
-        const int lo = g->c < g->t ? g->c : g->t;
-        const int hi = g->c < g->t ? g->t : g->c;
-        const size_t mlo = ((size_t)1 << lo) - 1, mhi = ((size_t)1 << hi) - 1;
-        const size_t cb = (size_t)1 << g->c, tb = (size_t)1 << g->t;
-        for (size_t p = b; p < e; p++) {
-            size_t x = ((p & ~mlo) << 1) | (p & mlo);  /* insert 0 at lo */
-            x = ((x & ~mhi) << 1) | (x & mhi);         /* insert 0 at hi */
-            size_t i10 = x | cb;                       /* control=1,target=0 */
-            size_t i11 = x | cb | tb;                  /* control=1,target=1 */
-            if (g->type == G_CNOT) {
-                cplx tmp = s[i10]; s[i10] = s[i11]; s[i11] = tmp;
-            } else { /* CZ */
-                s[i11] = -s[i11];
-            }
-        }
-    }
-}
-
-/* partial norm and <Z_zq> over amplitudes [b, e) */
-static void local_reduce(const cplx *s, size_t b, size_t e, int zq,
-                         double *nrm, double *z)
-{
-    double a = 0, zz = 0;
-    for (size_t i = b; i < e; i++) {
-        double p = creal(s[i]) * creal(s[i]) + cimag(s[i]) * cimag(s[i]);
-        a += p;
-        zz += ((i >> zq) & 1) ? -p : p;
-    }
-    *nrm = a; *z = zz;
-}
-
-/* ------------------------------------------------------------------ */
-/* Circuits                                                            */
-/* ------------------------------------------------------------------ */
-typedef struct { Gate *g; int m, cap; } Circuit;
-
-static void add_gate(Circuit *C, GateType type, int t, int c, double theta)
-{
-    if (C->m == C->cap) {
-        C->cap = C->cap ? 2 * C->cap : 1024;
-        C->g = realloc(C->g, (size_t)C->cap * sizeof(Gate));
-        if (!C->g) { perror("realloc"); exit(1); }
-    }
-    Gate *g = &C->g[C->m++];
-    g->type = type; g->t = t; g->c = c; g->theta = theta;
-    make_matrix(g);
-}
-
-static uint64_t rng_state = 88172645463325252ULL;
-static uint64_t rnd(void) /* splitmix64: deterministic across runs */
-{
-    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-static double rnd01(void) { return (rnd() >> 11) * (1.0 / 9007199254740992.0); }
-
-static void build_ghz(Circuit *C, int n)
-{
-    add_gate(C, G_H, 0, 0, 0);
-    for (int i = 0; i + 1 < n; i++) add_gate(C, G_CNOT, i + 1, i, 0);
-}
-
-/* depth layers; each layer = random 1q gate on every qubit + entangling layer */
-static void build_random(Circuit *C, int n, int depth, const char *topo)
-{
-    static const GateType one[] = { G_H, G_X, G_Y, G_Z, G_RX, G_RY, G_RZ };
-    for (int l = 0; l < depth; l++) {
-        for (int q = 0; q < n; q++)
-            add_gate(C, one[rnd() % 7], q, 0, 2.0 * M_PI * rnd01());
-        if (!strcmp(topo, "all")) {
-            for (int k = 0; k < n; k++) {
-                int a = (int)(rnd() % n), b = (int)(rnd() % n);
-                if (a == b) b = (b + 1) % n;
-                add_gate(C, (k & 1) ? G_CZ : G_CNOT, b, a, 0);
-            }
-        } else {
-            for (int q = 0; q + 1 < n; q++)
-                add_gate(C, (q & 1) ? G_CZ : G_CNOT, q + 1, q, 0);
-            if (!strcmp(topo, "circular") && n > 2)
-                add_gate(C, G_CNOT, 0, n - 1, 0);
-        }
-    }
-}
-
-/* d identical-cost rotations on a single target qubit: isolates stride effect */
-static void build_target(Circuit *C, int d, int q)
-{
-    for (int k = 0; k < d; k++) add_gate(C, G_RX, q, 0, 0.1 * (k + 1));
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Operations: a plain gate or a fused block of gates                  */
-/* ------------------------------------------------------------------ */
-#define MAXK 6                 /* max fused qubits (matrix 64x64)        */
-#define MAXD (1 << MAXK)
+typedef struct {
+    Gate *g;
+    int m;
+    int capacity;
+} Circuit;
 
 typedef struct {
-    int k;                     /* 0 = plain gate, >0 = #fused qubits,
-                                  -1 = cache-blocked run of local gates  */
-    Gate g;                    /* the gate when k == 0                   */
-    Gate *run; int nrun; int bbits; /* blocked run: gates, count, log2(block) */
-    size_t mask[MAXK];         /* insertion masks of the sorted qubits   */
-    size_t off[MAXD];          /* index offsets of the 2^k local states  */
-    double *Tr, *Ti;           /* D*D, column-major: T[c*D+r] = U[r][c]  */
-} Op;
-
-static void *abuf(size_t bytes)            /* 64-byte aligned buffer     */
-{
-    bytes = (bytes + 63) & ~(size_t)63;
-    void *p = aligned_alloc(64, bytes);
-    if (!p) { perror("alloc"); exit(1); }
-    return p;
-}
-
-static inline size_t op_items(const Op *o, size_t N)
-{
-    if (o->k < 0) return N >> o->bbits;            /* one item = one block */
-    return o->k ? (N >> o->k) : gate_items(&o->g, N);
-}
-
-/* Apply work items [b, e) of a fused op. Each item owns D = 2^k amplitudes
- * (indices that differ only in the k fused qubit bits): gather, dense
- * matrix-vector product in registers/L1, scatter. Items never overlap. */
-static void apply_fused_range(cplx *restrict s, const Op *op, size_t b, size_t e)
-{
-    const int k = op->k, D = 1 << k;
-    double vr[MAXD], vi[MAXD], orr[MAXD], oi[MAXD];
-    for (size_t p = b; p < e; p++) {
-        size_t x = p;
-        for (int j = 0; j < k; j++)                    /* insert 0 bits, low to high */
-            x = ((x & ~op->mask[j]) << 1) | (x & op->mask[j]);
-        for (int a = 0; a < D; a++) {
-            const cplx z = s[x + op->off[a]];
-            vr[a] = creal(z); vi[a] = cimag(z); orr[a] = 0; oi[a] = 0;
-        }
-        for (int c = 0; c < D; c++) {
-            const double ar = vr[c], ai = vi[c];
-            const double *restrict tr = op->Tr + (size_t)c * D;
-            const double *restrict ti = op->Ti + (size_t)c * D;
-            for (int r = 0; r < D; r++) {              /* contiguous: SIMD-friendly */
-                orr[r] += tr[r] * ar - ti[r] * ai;
-                oi[r]  += tr[r] * ai + ti[r] * ar;
-            }
-        }
-        for (int a = 0; a < D; a++) {
-            double *z = (double *)&s[x + op->off[a]];
-            z[0] = orr[a]; z[1] = oi[a];
-        }
-    }
-}
-
-/* Cache-blocked run: every gate of the run touches only qubits < bbits, so
- * the whole run can be applied to one block of 2^bbits amplitudes while it
- * stays in L1/L2, instead of sweeping the full statevector once per gate. */
-static void apply_run_blocks(cplx *restrict s, const Op *o, size_t b, size_t e)
-{
-    const size_t B = (size_t)1 << o->bbits;
-    for (size_t blk = b; blk < e; blk++) {
-        cplx *base = s + blk * B;
-        for (int i = 0; i < o->nrun; i++)
-            apply_range(base, &o->run[i], 0, gate_items(&o->run[i], B));
-    }
-}
-
-static inline void apply_op(cplx *restrict s, const Op *o, size_t b, size_t e)
-{
-    if (o->k < 0)      apply_run_blocks(s, o, b, e);
-    else if (o->k > 0) apply_fused_range(s, o, b, e);
-    else               apply_range(s, &o->g, b, e);
-}
-
-static int qadd(int *Q, int nq, int q)
-{
-    for (int i = 0; i < nq; i++) if (Q[i] == q) return nq;
-    Q[nq] = q;
-    return nq + 1;
-}
-
-/* Build one fused op from gates gs[0..cnt) acting on the qubit set Q[0..nq). */
-static Op build_fused(const Gate *gs, int cnt, const int *Qin, int nq)
-{
-    Op op;
-    memset(&op, 0, sizeof op);
-    int Q[MAXK];
-    for (int i = 0; i < nq; i++) Q[i] = Qin[i];
-    for (int i = 1; i < nq; i++) {                     /* sort ascending */
-        int v = Q[i], j = i - 1;
-        while (j >= 0 && Q[j] > v) { Q[j + 1] = Q[j]; j--; }
-        Q[j + 1] = v;
-    }
-    const int k = nq, D = 1 << k;
-    op.k = k;
-    for (int j = 0; j < k; j++) op.mask[j] = ((size_t)1 << Q[j]) - 1;
-    for (int a = 0; a < D; a++) {
-        size_t o = 0;
-        for (int j = 0; j < k; j++) if ((a >> j) & 1) o |= (size_t)1 << Q[j];
-        op.off[a] = o;
-    }
-    /* M = G_cnt ... G_1, stored as D columns; column c starts as e_c and is
-     * updated by applying each gate to it as a k-qubit statevector. */
-    cplx *M = abuf((size_t)D * D * sizeof(cplx));
-    memset(M, 0, (size_t)D * D * sizeof(cplx));
-    /* Matrix columns are independent: parallelize fused-matrix initialization. */
-    #pragma omp parallel for schedule(static)
-    for (int c = 0; c < D; c++) M[(size_t)c * D + c] = 1;
-    for (int i = 0; i < cnt; i++) {
-        Gate lg = gs[i];
-        for (int j = 0; j < k; j++) {
-            if (gs[i].t == Q[j]) lg.t = j;
-            if (gs[i].type >= G_CNOT && gs[i].c == Q[j]) lg.c = j;
-        }
-        const size_t items = gate_items(&lg, (size_t)D);
-        /* Each column is a separate small statevector. No two workers write
-           to the same column, so this loop is race-free. */
-        #pragma omp parallel for schedule(static)
-        for (int c = 0; c < D; c++)
-            apply_range(M + (size_t)c * D, &lg, 0, items);
-    }
-    op.Tr = abuf((size_t)D * D * sizeof(double));
-    op.Ti = abuf((size_t)D * D * sizeof(double));
-    #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < (size_t)D * D; i++) {
-        op.Tr[i] = creal(M[i]);
-        op.Ti[i] = cimag(M[i]);
-    }
-    aligned_free(M);
-    return op;
-}
-
-static Op *plain_ops(const Circuit *C)
-{
-    Op *ops = calloc((size_t)C->m + 1, sizeof(Op));
-    if (!ops) { perror("calloc"); exit(1); }
-    for (int i = 0; i < C->m; i++) ops[i].g = C->g[i];
-    return ops;
-}
-
-static void flush_group(Op *ops, int *no, const Gate *gs, int cnt, const int *Q, int nq)
-{
-    if (cnt <= 0) return;
-    if (cnt == 1) { memset(&ops[*no], 0, sizeof(Op)); ops[*no].g = gs[0]; }
-    else          ops[*no] = build_fused(gs, cnt, Q, nq);
-    (*no)++;
-}
-
-/* Greedy fusion: extend the current group while the union of the qubits it
- * touches stays <= kmax; otherwise flush it and start a new group. The
- * product keeps the circuit order, so the result is exact (up to rounding). */
-static Op *fuse_circuit(const Circuit *C, int kmax, int *nops)
-{
-    Op *ops = calloc((size_t)C->m + 1, sizeof(Op));
-    if (!ops) { perror("calloc"); exit(1); }
-    int no = 0, Q[MAXK + 2], nq = 0, start = 0;
-    for (int i = 0; i < C->m; i++) {
-        const Gate *g = &C->g[i];
-        int tmp[MAXK + 2], nt = nq;
-        memcpy(tmp, Q, sizeof tmp);
-        nt = qadd(tmp, nt, g->t);
-        if (g->type >= G_CNOT) nt = qadd(tmp, nt, g->c);
-        if (nt > kmax) {
-            flush_group(ops, &no, C->g + start, i - start, Q, nq);
-            nq = qadd(Q, 0, g->t);
-            if (g->type >= G_CNOT) nq = qadd(Q, nq, g->c);
-            start = i;
-        } else {
-            memcpy(Q, tmp, sizeof Q);
-            nq = nt;
-        }
-    }
-    flush_group(ops, &no, C->g + start, C->m - start, Q, nq);
-    *nops = no;
-    return ops;
-}
-
-/* Cache blocking: group maximal runs of consecutive gates whose qubits are
- * all < bbits into one blocked op; other gates stay plain full sweeps.
- * (If fusion is also on, fused ops are left untouched: run blocking first.) */
-static Op *block_circuit(const Circuit *C, int bbits, int *nops)
-{
-    Op *ops = calloc((size_t)C->m + 1, sizeof(Op));
-    if (!ops) { perror("calloc"); exit(1); }
-    int no = 0, i = 0;
-    while (i < C->m) {
-        int j = i;
-        while (j < C->m && C->g[j].t < bbits &&
-               (C->g[j].type < G_CNOT || C->g[j].c < bbits)) j++;
-        if (j - i >= 2) {                           /* worth blocking */
-            ops[no].k = -1; ops[no].bbits = bbits; ops[no].nrun = j - i;
-            ops[no].run = malloc(sizeof(Gate) * (size_t)(j - i));
-            if (!ops[no].run) { perror("malloc"); exit(1); }
-            memcpy(ops[no].run, C->g + i, sizeof(Gate) * (size_t)(j - i));
-            no++; i = j;
-        } else {                                     /* single gate: plain sweep */
-            ops[no++].g = C->g[i]; i++;
-        }
-    }
-    *nops = no;
-    return ops;
-}
-
-static void free_ops(Op *ops, int m)
-{
-    for (int i = 0; i < m; i++) {
-        if (ops[i].k > 0) { aligned_free(ops[i].Tr); aligned_free(ops[i].Ti); }
-        if (ops[i].k < 0) free(ops[i].run);
-    }
-    free(ops);
-}
-
-/* Cost model (executed work, not "useful" work): complex multiply-add = 8
- * flops; a 1q gate does 4 complex mults + 2 adds per pair (28 flops);
- * CNOT/CZ do no arithmetic. Bytes = state read + written once per sweep. */
-static void op_cost(const Op *o, size_t N, double *flops, double *bytes)
-{
-    if (o->k < 0) {                       /* blocked run: same flops, one sweep */
-        for (int i = 0; i < o->nrun; i++)
-            if (o->run[i].type < G_CNOT) *flops += 14.0 * (double)N;
-        *bytes += 32.0 * (double)N;
-    } else if (o->k) { *flops += 8.0 * (double)(1 << o->k) * (double)N; *bytes += 32.0 * (double)N; }
-    else if (o->g.type < G_CNOT) { *flops += 14.0 * (double)N; *bytes += 32.0 * (double)N; }
-    else { *bytes += 16.0 * (double)N; }
-}
-
-/* ------------------------------------------------------------------ */
-/* Timing                                                              */
-/* ------------------------------------------------------------------ */
-static double now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
-typedef struct { double t_circ, t_red, norm, z; } Result;
-
-/* ------------------------------------------------------------------ */
-/* Sequential baseline                                                 */
-/* ------------------------------------------------------------------ */
-static Result run_seq(cplx *s, size_t N, const Op *ops, int m, int zq)
-{
-    Result r;
-    for (size_t i = 0; i < N; i++) s[i] = 0;
-    s[0] = 1;
-    double t0 = now();
-    for (int g = 0; g < m; g++) apply_op(s, &ops[g], 0, op_items(&ops[g], N));
-    double t1 = now();
-    local_reduce(s, 0, N, zq, &r.norm, &r.z);
-    double t2 = now();
-    r.t_circ = t1 - t0; r.t_red = t2 - t1;
-    return r;
-}
-
-/* ------------------------------------------------------------------ */
-/* Parallel version (persistent workers + barrier per gate)            */
-/* ------------------------------------------------------------------ */
-typedef enum { S_SEQ, S_STATIC, S_DYN_MUTEX, S_DYN_ATOMIC } Sched;
-typedef enum { RED_PARTIAL, RED_MUTEX } Reduce;
-
-#ifdef NO_PAD
-typedef struct { double norm, z; } Partial;                 /* false sharing */
-#else
-typedef struct { double norm, z; char pad[48]; } Partial;   /* 64-byte slot  */
-#endif
+    int start;
+    int count;
+    int nq;
+    int qubits[MAX_FUSE_QUBITS];
+    int dim;
+    cplx *U;
+} FusedOp;
 
 typedef struct {
-    cplx *state; size_t N;
-    const Op *ops; int m;
-    int T, zq;
-    Sched sched; Reduce red; size_t chunk;
-    pthread_barrier_t bar;
-    pthread_mutex_t mtx;      /* dynamic counter + mutex reduction */
-    size_t *counters;         /* one dynamic counter per gate (no reset race) */
-    Partial *partial;
-    double norm, z;           /* mutex-reduction accumulators */
-    double t0, t1, t2;
-} Shared;
+    FusedOp *ops;
+    int count;
+    int capacity;
+} FusedCircuit;
 
-typedef struct { Shared *sh; int tid; } Arg;
+/* =========================================================
+   THREAD POOL
+   ========================================================= */
 
-static void *worker(void *p)
+typedef enum {
+    JOB_MULTIPLICATION,
+    JOB_FUSION
+} JobType;
+
+typedef struct ThreadPool ThreadPool;
+
+typedef struct {
+    ThreadPool *pool;
+    int id;
+} WorkerContext;
+
+struct ThreadPool {
+
+    pthread_t *threads;
+    WorkerContext *contexts;
+
+    int thread_count;
+
+    pthread_mutex_t mutex;
+    pthread_cond_t work_available;
+    pthread_cond_t work_completed;
+
+    uint64_t generation;
+    int remaining;
+    int stop;
+
+    JobType job_type;
+
+    /* Multiplication job */
+    cplx *state;
+    uint64_t N;
+    int n;
+
+    /* Shared fused operation */
+    const FusedOp *op;
+
+    /* Fusion job */
+    const Circuit *circuit;
+};
+
+/* =========================================================
+   RANDOM NUMBER GENERATOR
+   ========================================================= */
+
+static uint64_t rng_state =
+    UINT64_C(88172645463325252);
+
+static uint64_t rng_next(void)
 {
-    Arg *a = p;
-    Shared *sh = a->sh;
-    const int tid = a->tid, T = sh->T;
-    const size_t N = sh->N;
-    cplx *s = sh->state;
+    rng_state ^= rng_state << 7;
+    rng_state ^= rng_state >> 9;
 
-    /* static chunk of the state owned by this thread (init + reduction) */
-    size_t sc = (N + T - 1) / T, sb = (size_t)tid * sc, se = sb + sc;
-    if (sb > N) sb = N;
-    if (se > N) se = N;
+    return rng_state;
+}
 
-    /* first-touch initialisation: pages land near the thread that uses them */
-    for (size_t i = sb; i < se; i++) s[i] = 0;
-    if (tid == 0) s[0] = 1;
+static double rng_uniform(void)
+{
+    return (double)(rng_next() >> 11) *
+           (1.0 / 9007199254740992.0);
+}
 
-    pthread_barrier_wait(&sh->bar);              /* start line */
-    if (tid == 0) sh->t0 = now();
+/* =========================================================
+   CIRCUIT CONSTRUCTION
+   ========================================================= */
 
-    for (int g = 0; g < sh->m; g++) {
-        const Op *gt = &sh->ops[g];
-        const size_t items = op_items(gt, N);
+static void circuit_init(Circuit *C)
+{
+    C->g = NULL;
+    C->m = 0;
+    C->capacity = 0;
+}
 
-        if (sh->sched == S_STATIC) {
-            size_t ch = (items + T - 1) / T, b = (size_t)tid * ch, e = b + ch;
-            if (e > items) e = items;
-            if (b < e) apply_op(s, gt, b, e);
-        } else {
-            const size_t ck = sh->chunk;
-            for (;;) {
-                size_t b;
-                if (sh->sched == S_DYN_MUTEX) {
-                    pthread_mutex_lock(&sh->mtx);
-                    b = sh->counters[g];
-                    sh->counters[g] = b + ck;
-                    pthread_mutex_unlock(&sh->mtx);
-                } else {
-                    b = __atomic_fetch_add(&sh->counters[g], ck, __ATOMIC_RELAXED);
+static void circuit_add(Circuit *C,
+                        GateType type,
+                        int q0,
+                        int q1,
+                        double theta)
+{
+    if (C->m == C->capacity) {
+
+        C->capacity = C->capacity ?
+                      2 * C->capacity : 128;
+
+        Gate *tmp = realloc(
+            C->g,
+            (size_t)C->capacity * sizeof(Gate)
+        );
+
+        if (!tmp) {
+            fprintf(stderr,
+                    "Circuit allocation failed.\n");
+            exit(EXIT_FAILURE);
+        }
+
+        C->g = tmp;
+    }
+
+    C->g[C->m++] = (Gate){
+        type, q0, q1, theta
+    };
+}
+
+static void build_random(Circuit *C,
+                         int n,
+                         int layers)
+{
+    circuit_init(C);
+
+    for (int layer = 0; layer < layers; ++layer) {
+
+        /* Random single-qubit gates. */
+        for (int q = 0; q < n; ++q) {
+
+            int choice = (int)(rng_next() % 3);
+
+            if (choice == 0) {
+
+                circuit_add(
+                    C, G_H, q, -1, 0.0
+                );
+            }
+            else if (choice == 1) {
+
+                double theta =
+                    2.0 * PI * rng_uniform();
+
+                circuit_add(
+                    C, G_RX, q, -1, theta
+                );
+            }
+            else {
+
+                double theta =
+                    2.0 * PI * rng_uniform();
+
+                circuit_add(
+                    C, G_RZ, q, -1, theta
+                );
+            }
+        }
+
+        /* Entangling gates. */
+        for (int q = 0; q + 1 < n; q += 2) {
+
+            circuit_add(
+                C, G_CNOT, q, q + 1, 0.0
+            );
+        }
+    }
+}
+
+/* =========================================================
+   LOCAL GATE APPLICATION
+   ========================================================= */
+
+static int find_local_qubit(const FusedOp *op, int q)
+{
+    for (int i = 0; i < op->nq; ++i) {
+
+        if (op->qubits[i] == q)
+            return i;
+    }
+
+    return -1;
+}
+
+static void apply_local_gate(cplx *v,
+                             const Gate *g,
+                             const FusedOp *op)
+{
+    int a = find_local_qubit(op, g->q0);
+
+    if (a < 0) {
+        fprintf(stderr,
+                "Fusion error: missing qubit %d.\n",
+                g->q0);
+        exit(EXIT_FAILURE);
+    }
+
+    int mask_a = 1 << a;
+
+    if (g->type == G_H) {
+
+        const double s = 1.0 / sqrt(2.0);
+
+        for (int i = 0; i < op->dim; ++i) {
+
+            if (!(i & mask_a)) {
+
+                int j = i | mask_a;
+
+                cplx x = v[i];
+                cplx y = v[j];
+
+                v[i] = (x + y) * s;
+                v[j] = (x - y) * s;
+            }
+        }
+    }
+
+    else if (g->type == G_RX) {
+
+        double c = cos(g->theta / 2.0);
+        double s = sin(g->theta / 2.0);
+
+        for (int i = 0; i < op->dim; ++i) {
+
+            if (!(i & mask_a)) {
+
+                int j = i | mask_a;
+
+                cplx x = v[i];
+                cplx y = v[j];
+
+                v[i] = c * x - I * s * y;
+                v[j] = -I * s * x + c * y;
+            }
+        }
+    }
+
+    else if (g->type == G_RZ) {
+
+        cplx e0 = cexp(-I * g->theta / 2.0);
+        cplx e1 = cexp(I * g->theta / 2.0);
+
+        for (int i = 0; i < op->dim; ++i) {
+
+            v[i] *= (i & mask_a) ? e1 : e0;
+        }
+    }
+
+    else if (g->type == G_CNOT) {
+
+        int b = find_local_qubit(op, g->q1);
+
+        if (b < 0) {
+            fprintf(stderr,
+                    "Fusion error: missing CNOT target %d.\n",
+                    g->q1);
+            exit(EXIT_FAILURE);
+        }
+
+        int mask_b = 1 << b;
+
+        for (int i = 0; i < op->dim; ++i) {
+
+            if ((i & mask_a) && !(i & mask_b)) {
+
+                int j = i | mask_b;
+
+                cplx tmp = v[i];
+                v[i] = v[j];
+                v[j] = tmp;
+            }
+        }
+    }
+}
+
+/* =========================================================
+   FUSION DATA STRUCTURES
+   ========================================================= */
+
+static int gate_qubits(const Gate *g, int *q)
+{
+    q[0] = g->q0;
+
+    if (g->type == G_CNOT) {
+
+        q[1] = g->q1;
+        return 2;
+    }
+
+    return 1;
+}
+
+static void fused_init(FusedCircuit *F)
+{
+    F->ops = NULL;
+    F->count = 0;
+    F->capacity = 0;
+}
+
+static void fused_add(FusedCircuit *F, FusedOp op)
+{
+    if (F->count == F->capacity) {
+
+        F->capacity = F->capacity ?
+                      2 * F->capacity : 64;
+
+        FusedOp *tmp = realloc(
+            F->ops,
+            (size_t)F->capacity * sizeof(FusedOp)
+        );
+
+        if (!tmp) {
+            fprintf(stderr,
+                    "Fused circuit allocation failed.\n");
+            exit(EXIT_FAILURE);
+        }
+
+        F->ops = tmp;
+    }
+
+    F->ops[F->count++] = op;
+}
+
+/* =========================================================
+   GREEDY GATE FUSION
+   ========================================================= */
+
+/*
+   This stage only determines the groups of gates.
+
+   Actual fused matrix construction is performed later
+   by the persistent thread pool.
+*/
+
+static FusedCircuit fuse_circuit(const Circuit *C)
+{
+    FusedCircuit F;
+    fused_init(&F);
+
+    int start = 0;
+
+    while (start < C->m) {
+
+        int qubits[MAX_FUSE_QUBITS];
+        int nq = 0;
+        int end = start;
+
+        while (end < C->m) {
+
+            const Gate *g = &C->g[end];
+
+            int required[2];
+            int nr = gate_qubits(g, required);
+
+            int candidate[MAX_FUSE_QUBITS];
+            int candidate_nq = nq;
+
+            for (int i = 0; i < nq; ++i)
+                candidate[i] = qubits[i];
+
+            int fits = 1;
+
+            for (int i = 0; i < nr; ++i) {
+
+                int found = 0;
+
+                for (int j = 0;
+                     j < candidate_nq;
+                     ++j) {
+
+                    if (candidate[j] == required[i]) {
+                        found = 1;
+                        break;
+                    }
                 }
-                if (b >= items) break;
-                size_t e = b + ck;
-                if (e > items) e = items;
-                apply_op(s, gt, b, e);
+
+                if (!found) {
+
+                    if (candidate_nq >=
+                        MAX_FUSE_QUBITS) {
+
+                        fits = 0;
+                        break;
+                    }
+
+                    candidate[candidate_nq++] =
+                        required[i];
+                }
+            }
+
+            if (!fits)
+                break;
+
+            /* Sort fused qubit indices. */
+            for (int i = 0; i < candidate_nq; ++i) {
+
+                for (int j = i + 1;
+                     j < candidate_nq;
+                     ++j) {
+
+                    if (candidate[j] < candidate[i]) {
+
+                        int tmp = candidate[i];
+                        candidate[i] = candidate[j];
+                        candidate[j] = tmp;
+                    }
+                }
+            }
+
+            nq = candidate_nq;
+
+            for (int i = 0; i < nq; ++i)
+                qubits[i] = candidate[i];
+
+            ++end;
+        }
+
+        if (end <= start) {
+
+            fprintf(stderr,
+                    "Fusion grouping failed at gate %d.\n",
+                    start);
+
+            exit(EXIT_FAILURE);
+        }
+
+        FusedOp op;
+        memset(&op, 0, sizeof(op));
+
+        op.start = start;
+        op.count = end - start;
+        op.nq = nq;
+        op.dim = 1 << nq;
+        op.U = NULL;
+
+        for (int i = 0; i < nq; ++i)
+            op.qubits[i] = qubits[i];
+
+        fused_add(&F, op);
+
+        start = end;
+    }
+
+    return F;
+}
+
+/* =========================================================
+   PARALLEL FUSED MATRIX CONSTRUCTION
+   ========================================================= */
+
+/*
+   Construct one column of U.
+
+   U[:, col] = G_m ... G_2 G_1 e_col
+
+   Each column is independent and can be constructed
+   by a different worker.
+*/
+
+static void build_matrix_column(const FusedOp *op,
+                                const Circuit *C,
+                                int col,
+                                cplx *v)
+{
+    int D = op->dim;
+
+    memset(v, 0, (size_t)D * sizeof(cplx));
+
+    /* Computational basis vector e_col. */
+    v[col] = 1.0;
+
+    /* Apply original gates in their original order. */
+    for (int j = 0; j < op->count; ++j) {
+
+        apply_local_gate(
+            v,
+            &C->g[op->start + j],
+            op
+        );
+    }
+
+    /* Write this column into U. */
+    for (int row = 0; row < D; ++row) {
+
+        op->U[(size_t)row * D + col] = v[row];
+    }
+}
+
+/* =========================================================
+   STATEVECTOR INDEX MAPPING
+   ========================================================= */
+
+static uint64_t embed_index(uint64_t local,
+                            const FusedOp *op)
+{
+    uint64_t result = 0;
+
+    for (int i = 0; i < op->nq; ++i) {
+
+        if (local & (UINT64_C(1) << i)) {
+
+            result |=
+                UINT64_C(1) << op->qubits[i];
+        }
+    }
+
+    return result;
+}
+
+static uint64_t make_base_index(uint64_t block,
+                               int n,
+                               const FusedOp *op)
+{
+    uint64_t base = 0;
+    int bit = 0;
+
+    for (int q = 0; q < n; ++q) {
+
+        int is_fused = 0;
+
+        for (int j = 0; j < op->nq; ++j) {
+
+            if (op->qubits[j] == q) {
+                is_fused = 1;
+                break;
             }
         }
-        pthread_barrier_wait(&sh->bar);          /* gate g+1 needs gate g done */
-    }
-    if (tid == 0) sh->t1 = now();
 
-    /* reduction of norm and <Z_zq> */
-    double ln, lz;
-    local_reduce(s, sb, se, sh->zq, &ln, &lz);
-    if (sh->red == RED_MUTEX) {
-        pthread_mutex_lock(&sh->mtx);
-        sh->norm += ln; sh->z += lz;
-        pthread_mutex_unlock(&sh->mtx);
-        pthread_barrier_wait(&sh->bar);
-    } else {
-        sh->partial[tid].norm = ln; sh->partial[tid].z = lz;
-        pthread_barrier_wait(&sh->bar);
-        if (tid == 0) {
-            double n2 = 0, z2 = 0;
-            for (int i = 0; i < T; i++) { n2 += sh->partial[i].norm; z2 += sh->partial[i].z; }
-            sh->norm = n2; sh->z = z2;
+        if (!is_fused) {
+
+            if (block & (UINT64_C(1) << bit))
+                base |= UINT64_C(1) << q;
+
+            ++bit;
         }
     }
-    if (tid == 0) sh->t2 = now();
+
+    return base;
+}
+
+/* =========================================================
+   TILED MATRIX-VECTOR MULTIPLICATION
+   ========================================================= */
+
+/*
+   Computes:
+
+       y = U * x
+
+   U is a D x D complex matrix.
+
+   Both matrix dimensions are traversed in tiles.
+*/
+
+static void tiled_matvec(const cplx *U,
+                         const cplx *x,
+                         cplx *y,
+                         int D)
+{
+    cplx accum[MAX_LOCAL_DIM];
+
+    for (int r = 0; r < D; ++r)
+        accum[r] = 0.0;
+
+    for (int r0 = 0;
+         r0 < D;
+         r0 += TILE_SIZE) {
+
+        int r_end = r0 + TILE_SIZE;
+
+        if (r_end > D)
+            r_end = D;
+
+        for (int c0 = 0;
+             c0 < D;
+             c0 += TILE_SIZE) {
+
+            int c_end = c0 + TILE_SIZE;
+
+            if (c_end > D)
+                c_end = D;
+
+            for (int r = r0; r < r_end; ++r) {
+
+                cplx sum = accum[r];
+
+                const cplx *row =
+                    &U[(size_t)r * D];
+
+                for (int c = c0;
+                     c < c_end;
+                     ++c) {
+
+                    sum += row[c] * x[c];
+                }
+
+                accum[r] = sum;
+            }
+        }
+    }
+
+    for (int r = 0; r < D; ++r)
+        y[r] = accum[r];
+}
+
+/* =========================================================
+   PROCESS A RANGE OF STATEVECTOR BLOCKS
+   ========================================================= */
+
+static void process_blocks(cplx *state,
+                           int n,
+                           const FusedOp *op,
+                           uint64_t begin,
+                           uint64_t end)
+{
+    int D = op->dim;
+
+    cplx x[MAX_LOCAL_DIM];
+    cplx y[MAX_LOCAL_DIM];
+
+    for (uint64_t block = begin;
+         block < end;
+         ++block) {
+
+        uint64_t base =
+            make_base_index(block, n, op);
+
+        /* Gather amplitudes. */
+        for (int c = 0; c < D; ++c) {
+
+            uint64_t idx =
+                base | embed_index(c, op);
+
+            x[c] = state[idx];
+        }
+
+        /* Tiled fused matrix-vector product. */
+        tiled_matvec(op->U, x, y, D);
+
+        /* Scatter amplitudes. */
+        for (int r = 0; r < D; ++r) {
+
+            uint64_t idx =
+                base | embed_index(r, op);
+
+            state[idx] = y[r];
+        }
+    }
+}
+
+/* =========================================================
+   PERSISTENT WORKER
+   ========================================================= */
+
+static void *pool_worker(void *arg)
+{
+    WorkerContext *ctx = (WorkerContext *)arg;
+    ThreadPool *pool = ctx->pool;
+
+    uint64_t seen_generation = 0;
+
+    for (;;) {
+
+        pthread_mutex_lock(&pool->mutex);
+
+        /* Wait for a new job. */
+        while (!pool->stop &&
+               pool->generation == seen_generation) {
+
+            pthread_cond_wait(
+                &pool->work_available,
+                &pool->mutex
+            );
+        }
+
+        if (pool->stop) {
+
+            pthread_mutex_unlock(&pool->mutex);
+            break;
+        }
+
+        seen_generation = pool->generation;
+
+        /* Copy job parameters under the mutex. */
+        JobType job_type = pool->job_type;
+
+        const FusedOp *op = pool->op;
+        const Circuit *C = pool->circuit;
+
+        cplx *state = pool->state;
+        uint64_t N = pool->N;
+        int n = pool->n;
+
+        int id = ctx->id;
+        int T = pool->thread_count;
+
+        pthread_mutex_unlock(&pool->mutex);
+
+        /* =================================================
+           JOB 1: PARALLEL FUSION CONSTRUCTION
+           ================================================= */
+
+        if (job_type == JOB_FUSION) {
+
+            int D = op->dim;
+
+            int begin = D * id / T;
+            int end = D * (id + 1) / T;
+
+            /*
+               Each worker has its own temporary vector.
+
+               MAX_LOCAL_DIM is bounded by the configuration,
+               so no dynamic allocation is required here.
+            */
+
+            cplx v[MAX_LOCAL_DIM];
+
+            for (int col = begin; col < end; ++col) {
+
+                build_matrix_column(
+                    op,
+                    C,
+                    col,
+                    v
+                );
+            }
+        }
+
+        /* =================================================
+           JOB 2: PARALLEL STATEVECTOR MULTIPLICATION
+           ================================================= */
+
+        else if (job_type == JOB_MULTIPLICATION) {
+
+            uint64_t blocks =
+                N / (uint64_t)op->dim;
+
+            uint64_t begin =
+                blocks * (uint64_t)id / (uint64_t)T;
+
+            uint64_t end =
+                blocks * (uint64_t)(id + 1) /
+                (uint64_t)T;
+
+            process_blocks(
+                state,
+                n,
+                op,
+                begin,
+                end
+            );
+        }
+
+        /* =================================================
+           SIGNAL JOB COMPLETION
+           ================================================= */
+
+        pthread_mutex_lock(&pool->mutex);
+
+        pool->remaining--;
+
+        if (pool->remaining == 0) {
+
+            pthread_cond_signal(
+                &pool->work_completed
+            );
+        }
+
+        pthread_mutex_unlock(&pool->mutex);
+    }
+
     return NULL;
 }
 
-static Result run_parallel(cplx *s, size_t N, const Op *ops, int m, int T,
-                           Sched sched, size_t chunk, Reduce red, int zq)
+/* =========================================================
+   THREAD POOL INITIALIZATION
+   ========================================================= */
+
+static int thread_pool_init(ThreadPool *pool,
+                            int threads)
 {
-    Shared sh;
-    memset(&sh, 0, sizeof sh);
-    sh.state = s; sh.N = N; sh.ops = ops; sh.m = m; sh.T = T; sh.zq = zq;
-    sh.sched = sched; sh.red = red; sh.chunk = chunk ? chunk : 4096;
-    sh.counters = calloc((size_t)m + 1, sizeof(size_t));
-    sh.partial = aligned_alloc(64, sizeof(Partial) * (size_t)((T + 3) & ~3));
-    if (!sh.counters || !sh.partial) { perror("alloc"); exit(1); }
-    memset(sh.partial, 0, sizeof(Partial) * (size_t)((T + 3) & ~3));
-    pthread_barrier_init(&sh.bar, NULL, (unsigned)T);
-    pthread_mutex_init(&sh.mtx, NULL);
+    memset(pool, 0, sizeof(*pool));
 
-    pthread_t *th = malloc(sizeof(pthread_t) * (size_t)T);
-    Arg *args = malloc(sizeof(Arg) * (size_t)T);
-    for (int i = 0; i < T; i++) { args[i].sh = &sh; args[i].tid = i; }
-    for (int i = 1; i < T; i++)
-        if (pthread_create(&th[i], NULL, worker, &args[i])) { perror("pthread_create"); exit(1); }
-    worker(&args[0]);                            /* main thread is worker 0 */
-    for (int i = 1; i < T; i++) pthread_join(th[i], NULL);
+    pool->thread_count = threads;
 
-    Result r = { sh.t1 - sh.t0, sh.t2 - sh.t1, sh.norm, sh.z };
-    pthread_barrier_destroy(&sh.bar);
-    pthread_mutex_destroy(&sh.mtx);
-    free(sh.counters); aligned_free(sh.partial); free(th); free(args);
-    return r;
-}
+    pool->threads = malloc(
+        (size_t)threads * sizeof(pthread_t)
+    );
 
-/* ------------------------------------------------------------------ */
-/* Driver                                                              */
-/* ------------------------------------------------------------------ */
-static int cmp_d(const void *a, const void *b)
-{
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-static double median(double *v, int n) { qsort(v, (size_t)n, sizeof(double), cmp_d); return v[n / 2]; }
+    pool->contexts = malloc(
+        (size_t)threads * sizeof(WorkerContext)
+    );
 
-static const char *sched_name(Sched s)
-{
-    return s == S_SEQ ? "seq" : s == S_STATIC ? "static" : s == S_DYN_MUTEX ? "mutex" : "atomic";
-}
+    if (!pool->threads || !pool->contexts) {
 
-static double max_diff(const cplx *a, const cplx *b, size_t N)
-{
-    double d = 0;
-    #pragma omp parallel for reduction(max:d) schedule(static)
-    for (size_t i = 0; i < N; i++) {
-        double x = cabs(a[i] - b[i]);
-        if (x > d) d = x;
+        fprintf(stderr,
+                "Thread pool allocation failed.\n");
+
+        free(pool->threads);
+        free(pool->contexts);
+
+        return -1;
     }
-    return d;
+
+    if (pthread_mutex_init(
+            &pool->mutex, NULL) != 0) {
+
+        fprintf(stderr,
+                "Mutex initialization failed.\n");
+
+        free(pool->threads);
+        free(pool->contexts);
+
+        return -1;
+    }
+
+    if (pthread_cond_init(
+            &pool->work_available, NULL) != 0) {
+
+        fprintf(stderr,
+                "Condition variable initialization failed.\n");
+
+        pthread_mutex_destroy(&pool->mutex);
+
+        free(pool->threads);
+        free(pool->contexts);
+
+        return -1;
+    }
+
+    if (pthread_cond_init(
+            &pool->work_completed, NULL) != 0) {
+
+        fprintf(stderr,
+                "Condition variable initialization failed.\n");
+
+        pthread_cond_destroy(
+            &pool->work_available
+        );
+
+        pthread_mutex_destroy(&pool->mutex);
+
+        free(pool->threads);
+        free(pool->contexts);
+
+        return -1;
+    }
+
+    pool->generation = 0;
+    pool->remaining = 0;
+    pool->stop = 0;
+
+    int created = 0;
+
+    for (int t = 0; t < threads; ++t) {
+
+        pool->contexts[t].pool = pool;
+        pool->contexts[t].id = t;
+
+        int rc = pthread_create(
+            &pool->threads[t],
+            NULL,
+            pool_worker,
+            &pool->contexts[t]
+        );
+
+        if (rc != 0) {
+
+            fprintf(stderr,
+                    "pthread_create failed: %s\n",
+                    strerror(rc));
+
+            pthread_mutex_lock(&pool->mutex);
+
+            pool->stop = 1;
+
+            pthread_cond_broadcast(
+                &pool->work_available
+            );
+
+            pthread_mutex_unlock(&pool->mutex);
+
+            for (int j = 0; j < created; ++j)
+                pthread_join(pool->threads[j], NULL);
+
+            pthread_cond_destroy(
+                &pool->work_completed
+            );
+
+            pthread_cond_destroy(
+                &pool->work_available
+            );
+
+            pthread_mutex_destroy(&pool->mutex);
+
+            free(pool->threads);
+            free(pool->contexts);
+
+            return -1;
+        }
+
+        created++;
+    }
+
+    return 0;
 }
 
-static void usage(void)
+/* =========================================================
+   COMMON JOB COMPLETION WAIT
+   ========================================================= */
+
+static void thread_pool_wait(ThreadPool *pool)
 {
-    puts("usage: qsim_hybrid_parallel [options]\n"
-         "  -n N   qubits (default 20)            -d D  depth / #gates (default 20)\n"
-         "  -t T   threads (default 4)            -s S  seq|static|mutex|atomic (default static)\n"
-         "  -c C   ghz|random|target (random)     -T X  linear|circular|all (linear)\n"
-         "  -q Q   target qubit for -c target     -k K  dynamic chunk, work items (4096)\n"
-         "  -r R   repetitions, median (5)        -R M  partial|mutex reduction (partial)\n"
-         "  -f K   gate-fusion width 1..6 (default 1 = off; dense, raises flops/byte)\n"
-         "  -B b   cache blocking: block = 2^b amplitudes (default 0 = off; try 13..15)\n"
-         "  -b 0/1 also time sequential baselines (1)\n"
-         "  -S s   RNG seed                       -V    validate (fusion + parallel)\n"
-         "  -H     print CSV header");
+    while (pool->remaining > 0) {
+
+        pthread_cond_wait(
+            &pool->work_completed,
+            &pool->mutex
+        );
+    }
 }
+
+/* =========================================================
+   DISPATCH FUSION JOB
+   ========================================================= */
+
+static void thread_pool_dispatch_fusion(
+    ThreadPool *pool,
+    const Circuit *C,
+    const FusedOp *op)
+{
+    pthread_mutex_lock(&pool->mutex);
+
+    pool->job_type = JOB_FUSION;
+
+    pool->circuit = C;
+    pool->op = op;
+
+    pool->state = NULL;
+    pool->N = 0;
+    pool->n = 0;
+
+    pool->remaining = pool->thread_count;
+
+    pool->generation++;
+
+    pthread_cond_broadcast(
+        &pool->work_available
+    );
+
+    thread_pool_wait(pool);
+
+    pthread_mutex_unlock(&pool->mutex);
+}
+
+/* =========================================================
+   DISPATCH MULTIPLICATION JOB
+   ========================================================= */
+
+static void thread_pool_dispatch(ThreadPool *pool,
+                                 cplx *state,
+                                 uint64_t N,
+                                 int n,
+                                 const FusedOp *op)
+{
+    pthread_mutex_lock(&pool->mutex);
+
+    pool->job_type = JOB_MULTIPLICATION;
+
+    pool->state = state;
+    pool->N = N;
+    pool->n = n;
+    pool->op = op;
+
+    pool->circuit = NULL;
+
+    pool->remaining = pool->thread_count;
+
+    pool->generation++;
+
+    pthread_cond_broadcast(
+        &pool->work_available
+    );
+
+    thread_pool_wait(pool);
+
+    pthread_mutex_unlock(&pool->mutex);
+}
+
+/* =========================================================
+   BUILD ALL FUSED MATRICES IN PARALLEL
+   ========================================================= */
+
+static void build_fused_matrices_parallel(
+    FusedCircuit *F,
+    const Circuit *C,
+    ThreadPool *pool)
+{
+    for (int i = 0; i < F->count; ++i) {
+
+        FusedOp *op = &F->ops[i];
+
+        int D = op->dim;
+
+        /* Allocate fused matrix. */
+        op->U = calloc(
+            (size_t)D * D,
+            sizeof(cplx)
+        );
+
+        if (!op->U) {
+
+            fprintf(stderr,
+                    "Fused matrix allocation failed.\n");
+
+            exit(EXIT_FAILURE);
+        }
+
+        /*
+           Distribute independent columns among workers.
+        */
+
+        thread_pool_dispatch_fusion(
+            pool,
+            C,
+            op
+        );
+    }
+}
+
+/* =========================================================
+   RUN FUSED SIMULATION
+   ========================================================= */
+
+static void run_fused(cplx *state,
+                      uint64_t N,
+                      int n,
+                      const FusedCircuit *F,
+                      ThreadPool *pool)
+{
+    for (int i = 0; i < F->count; ++i) {
+
+        thread_pool_dispatch(
+            pool,
+            state,
+            N,
+            n,
+            &F->ops[i]
+        );
+    }
+}
+
+/* =========================================================
+   REFERENCE GATE-BY-GATE SIMULATOR
+   ========================================================= */
+
+static void apply_plain_gate(cplx *state,
+                             uint64_t N,
+                             const Gate *g)
+{
+    uint64_t mask_a =
+        UINT64_C(1) << g->q0;
+
+    if (g->type == G_H) {
+
+        double s = 1.0 / sqrt(2.0);
+
+        for (uint64_t i = 0; i < N; ++i) {
+
+            if (!(i & mask_a)) {
+
+                uint64_t j = i | mask_a;
+
+                cplx x = state[i];
+                cplx y = state[j];
+
+                state[i] = (x + y) * s;
+                state[j] = (x - y) * s;
+            }
+        }
+    }
+
+    else if (g->type == G_RX) {
+
+        double c = cos(g->theta / 2.0);
+        double s = sin(g->theta / 2.0);
+
+        for (uint64_t i = 0; i < N; ++i) {
+
+            if (!(i & mask_a)) {
+
+                uint64_t j = i | mask_a;
+
+                cplx x = state[i];
+                cplx y = state[j];
+
+                state[i] = c * x - I * s * y;
+                state[j] = -I * s * x + c * y;
+            }
+        }
+    }
+
+    else if (g->type == G_RZ) {
+
+        cplx e0 =
+            cexp(-I * g->theta / 2.0);
+
+        cplx e1 =
+            cexp(I * g->theta / 2.0);
+
+        for (uint64_t i = 0; i < N; ++i) {
+
+            state[i] *=
+                (i & mask_a) ? e1 : e0;
+        }
+    }
+
+    else if (g->type == G_CNOT) {
+
+        uint64_t mask_b =
+            UINT64_C(1) << g->q1;
+
+        for (uint64_t i = 0; i < N; ++i) {
+
+            if ((i & mask_a) && !(i & mask_b)) {
+
+                uint64_t j = i | mask_b;
+
+                cplx tmp = state[i];
+
+                state[i] = state[j];
+                state[j] = tmp;
+            }
+        }
+    }
+}
+
+static void run_plain(cplx *state,
+                      uint64_t N,
+                      const Circuit *C)
+{
+    for (int i = 0; i < C->m; ++i) {
+
+        apply_plain_gate(
+            state, N, &C->g[i]
+        );
+    }
+}
+
+/* =========================================================
+   METRICS
+   ========================================================= */
+
+static void calculate_metrics(const cplx *state,
+                              uint64_t N,
+                              double *norm,
+                              double *z0)
+{
+    *norm = 0.0;
+    *z0 = 0.0;
+
+    for (uint64_t i = 0; i < N; ++i) {
+
+        double p =
+            creal(state[i] * conj(state[i]));
+
+        *norm += p;
+
+        if (i & 1)
+            *z0 -= p;
+        else
+            *z0 += p;
+    }
+}
+
+static double state_difference(const cplx *a,
+                               const cplx *b,
+                               uint64_t N)
+{
+    double max_error = 0.0;
+
+    for (uint64_t i = 0; i < N; ++i) {
+
+        double e = cabs(a[i] - b[i]);
+
+        if (e > max_error)
+            max_error = e;
+    }
+
+    return max_error;
+}
+
+/* =========================================================
+   TIMING
+   ========================================================= */
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(
+            CLOCK_MONOTONIC, &ts) != 0) {
+
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
+
+    return (double)ts.tv_sec +
+           (double)ts.tv_nsec * 1e-9;
+}
+
+/* =========================================================
+   THREAD POOL DESTRUCTION
+   ========================================================= */
+
+static void thread_pool_destroy(ThreadPool *pool)
+{
+    pthread_mutex_lock(&pool->mutex);
+
+    pool->stop = 1;
+
+    pthread_cond_broadcast(
+        &pool->work_available
+    );
+
+    pthread_mutex_unlock(&pool->mutex);
+
+    for (int t = 0;
+         t < pool->thread_count;
+         ++t) {
+
+        pthread_join(pool->threads[t], NULL);
+    }
+
+    pthread_cond_destroy(
+        &pool->work_available
+    );
+
+    pthread_cond_destroy(
+        &pool->work_completed
+    );
+
+    pthread_mutex_destroy(&pool->mutex);
+
+    free(pool->threads);
+    free(pool->contexts);
+
+    pool->threads = NULL;
+    pool->contexts = NULL;
+}
+
+/* =========================================================
+   CLEANUP
+   ========================================================= */
+
+static void free_fused(FusedCircuit *F)
+{
+    for (int i = 0; i < F->count; ++i)
+        free(F->ops[i].U);
+
+    free(F->ops);
+
+    F->ops = NULL;
+    F->count = 0;
+}
+
+static void usage(const char *program)
+{
+    fprintf(stderr,
+        "Usage: %s THREADS N LAYERS [validate]\n"
+        "Example: %s 4 16 10 validate\n",
+        program, program
+    );
+}
+
+/* =========================================================
+   MAIN
+   ========================================================= */
 
 int main(int argc, char **argv)
 {
-    int n = 20, depth = 20, T = 4, reps = 5, tq = 0, baseline = 1, validate = 0, fuse = 1, bblk = 0;
-    size_t chunk = 4096;
-    Sched sched = S_STATIC; Reduce red = RED_PARTIAL;
-    const char *circ = "random", *topo = "linear";
-    int opt;
-    while ((opt = getopt(argc, argv, "n:d:t:s:c:T:q:k:r:R:b:f:B:S:VHh")) != -1) {
-        switch (opt) {
-        case 'n': n = atoi(optarg); break;
-        case 'd': depth = atoi(optarg); break;
-        case 't': T = atoi(optarg); break;
-        case 's': sched = !strcmp(optarg, "seq") ? S_SEQ : !strcmp(optarg, "static") ? S_STATIC
-                        : !strcmp(optarg, "mutex") ? S_DYN_MUTEX : S_DYN_ATOMIC; break;
-        case 'c': circ = optarg; break;
-        case 'T': topo = optarg; break;
-        case 'q': tq = atoi(optarg); break;
-        case 'k': chunk = (size_t)atol(optarg); break;
-        case 'r': reps = atoi(optarg); break;
-        case 'R': red = !strcmp(optarg, "mutex") ? RED_MUTEX : RED_PARTIAL; break;
-        case 'b': baseline = atoi(optarg); break;
-        case 'f': fuse = atoi(optarg); break;
-        case 'B': bblk = atoi(optarg); break;
-        case 'S': rng_state = (uint64_t)atoll(optarg); break;
-        case 'V': validate = 1; break;
-        case 'H': puts("circuit,n,depth,topology,gates,sched,threads,chunk,reduce,"
-                       "circ_ms,red_ms,speedup,efficiency,norm_err,"
-                       "fuse,block_bits,ops,ai_flop_per_byte,gflops,abs_speedup"); return 0;
-        default: usage(); return 0;
-        }
+    if (argc < 4 || argc > 5) {
+
+        usage(argv[0]);
+        return EXIT_FAILURE;
     }
-    if (n < 2 || n > 30 || T < 1 || reps < 1 || tq < 0 || tq >= n || fuse < 1 || fuse > MAXK || bblk < 0 || bblk > n) {
-        usage(); return 1;
+
+    int threads = atoi(argv[1]);
+    int n = atoi(argv[2]);
+    int layers = atoi(argv[3]);
+
+    int validate = (
+        argc == 5 &&
+        strcmp(argv[4], "validate") == 0
+    );
+
+    if (threads < 1 ||
+        n < 2 ||
+        n > 30 ||
+        layers < 1) {
+
+        fprintf(stderr,
+                "Invalid arguments.\n");
+
+        usage(argv[0]);
+
+        return EXIT_FAILURE;
     }
-    if (fuse > n) fuse = n;
 
-    Circuit C = { 0 };
-    if (!strcmp(circ, "ghz")) build_ghz(&C, n);
-    else if (!strcmp(circ, "target")) build_target(&C, depth, tq);
-    else build_random(&C, n, depth, topo);
+    uint64_t N = UINT64_C(1) << n;
 
-    const size_t N = (size_t)1 << n;
-    cplx *s = aligned_alloc(64, N * sizeof(cplx));
-    if (!s) { fprintf(stderr, "cannot allocate %.1f MB\n", N * sizeof(cplx) / 1e6); return 1; }
-    const int zq = 0;
+    /* =====================================================
+       1. BUILD CIRCUIT
+       ===================================================== */
 
-    Op *ops_plain = plain_ops(&C);                 /* original gate-by-gate list */
-    int mf = C.m;
-    Op *ops = ops_plain;                           /* list that is actually run  */
-    if (fuse >= 2) ops = fuse_circuit(&C, fuse, &mf);
-    else if (bblk >= 2) ops = block_circuit(&C, bblk, &mf);
+    Circuit C;
+    build_random(&C, n, layers);
+
+    /* =====================================================
+       2. ALLOCATE STATEVECTOR
+       ===================================================== */
+
+    cplx *state = calloc(
+        (size_t)N,
+        sizeof(cplx)
+    );
+
+    if (!state) {
+
+        fprintf(stderr,
+                "Statevector allocation failed.\n");
+
+        free(C.g);
+
+        return EXIT_FAILURE;
+    }
+
+    state[0] = 1.0;
+
+    /* =====================================================
+       3. GREEDY FUSION GROUPING
+       ===================================================== */
+
+    double grouping_start = now_seconds();
+
+    FusedCircuit F = fuse_circuit(&C);
+
+    double grouping_time =
+        now_seconds() - grouping_start;
+
+    /* =====================================================
+       4. OPTIONAL REFERENCE SIMULATION
+       ===================================================== */
+
+    cplx *reference = NULL;
 
     if (validate) {
-        cplx *ref = aligned_alloc(64, N * sizeof(cplx));
-        cplx *ref2 = aligned_alloc(64, N * sizeof(cplx));
-        if (!ref || !ref2) { fprintf(stderr, "alloc failed\n"); return 1; }
-        Result rs = run_seq(ref, N, ops_plain, C.m, zq);
-        printf("sequential (unfused): gates=%d norm=%.15f <Z0>=%.6f\n", C.m, rs.norm, rs.z);
-        if (!strcmp(circ, "ghz"))
-            printf("GHZ check: |a0|^2=%.12f |a_last|^2=%.12f (expect 0.5, 0.5)\n",
-                   pow(cabs(ref[0]), 2), pow(cabs(ref[N - 1]), 2));
-        int fails = 0;
 
-        /* 1) fusion correctness: fused sequential vs unfused sequential */
-        for (int kf = 2; kf <= MAXK && kf <= n; kf++) {
-            int mk;
-            Op *ok_ops = fuse_circuit(&C, kf, &mk);
-            Result r = run_seq(s, N, ok_ops, mk, zq);
-            double d = max_diff(ref, s, N);
-            int ok = d < 1e-10 && fabs(r.norm - 1) < 1e-9 && fabs(r.z - rs.z) < 1e-9;
-            if (!ok) fails++;
-            printf("fusion K=%d ops=%-5d (from %d gates) max|diff|=%.2e norm=%.12f  %s\n",
-                   kf, mk, C.m, d, r.norm, ok ? "PASS" : "FAIL");
-            free_ops(ok_ops, mk);
+        reference = calloc(
+            (size_t)N,
+            sizeof(cplx)
+        );
+
+        if (!reference) {
+
+            fprintf(stderr,
+                    "Validation allocation failed.\n");
+
+            free(state);
+            free_fused(&F);
+            free(C.g);
+
+            return EXIT_FAILURE;
         }
 
-        /* 1b) cache-blocking correctness (several block sizes) */
-        for (int bb = 2; bb <= n; bb += (n > 8 ? 3 : 1)) {
-            int mk;
-            Op *ok_ops = block_circuit(&C, bb, &mk);
-            Result r = run_seq(s, N, ok_ops, mk, zq);
-            double d = max_diff(ref, s, N);
-            int ok = d < 1e-10 && fabs(r.norm - 1) < 1e-9 && fabs(r.z - rs.z) < 1e-9;
-            if (!ok) fails++;
-            printf("blocking b=%-2d ops=%-5d (from %d gates) max|diff|=%.2e  %s\n",
-                   bb, mk, C.m, d, ok ? "PASS" : "FAIL");
-            free_ops(ok_ops, mk);
-        }
+        reference[0] = 1.0;
 
-        /* 2) parallel correctness on the op list selected with -f / -B */
-        Result rf = run_seq(ref2, N, ops, mf, zq);
-        printf("parallel checks use fuse=%d block=%d (%d ops)\n", fuse, bblk, mf);
-        const int tlist[] = { 1, 2, 3, 4, T };
-        const Sched slist[] = { S_STATIC, S_DYN_MUTEX, S_DYN_ATOMIC };
-        for (int a = 0; a < 5; a++)
-            for (int b = 0; b < 3; b++)
-                for (int rr = 0; rr < 2; rr++) {
-                    Result r = run_parallel(s, N, ops, mf, tlist[a], slist[b], 64, (Reduce)rr, zq);
-                    double d = max_diff(ref2, s, N);
-                    int ok = d < 1e-12 && fabs(r.norm - 1) < 1e-9 && fabs(r.z - rf.z) < 1e-9;
-                    if (!ok) fails++;
-                    printf("T=%-2d %-6s red=%-7s max|diff|=%.2e norm=%.12f  %s\n", tlist[a],
-                           sched_name(slist[b]), rr ? "mutex" : "partial", d, r.norm, ok ? "PASS" : "FAIL");
-                }
-        printf("%s\n", fails ? "VALIDATION FAILED" : "ALL PASSED");
-        return fails != 0;
+        run_plain(reference, N, &C);
     }
 
-    double *tc = malloc(sizeof(double) * (size_t)reps), *tr = malloc(sizeof(double) * (size_t)reps);
-    double *tb = malloc(sizeof(double) * (size_t)reps);
-    double norm_err = 0, seq_ms = 0, abs_seq_ms = 0;
+    /* =====================================================
+       5. INITIALIZE PERSISTENT THREAD POOL
+       ===================================================== */
 
-    /* unfused sequential reference, used for the "absolute" speedup */
-    if (baseline && ops != ops_plain) {
-        for (int i = 0; i < reps; i++) tb[i] = run_seq(s, N, ops_plain, C.m, zq).t_circ;
-        abs_seq_ms = median(tb, reps) * 1e3;
-    }
-    if (sched == S_SEQ || baseline) {
-        for (int i = 0; i < reps; i++) {
-            Result r = run_seq(s, N, ops, mf, zq);
-            tb[i] = r.t_circ; if (sched == S_SEQ) { tc[i] = r.t_circ; tr[i] = r.t_red; norm_err = fabs(r.norm - 1); }
-        }
-        seq_ms = median(tb, reps) * 1e3;
-        if (ops == ops_plain) abs_seq_ms = seq_ms;
-    }
-    double circ_ms, red_ms;
-    if (sched == S_SEQ) {
-        circ_ms = median(tc, reps) * 1e3; red_ms = median(tr, reps) * 1e3;
-        T = 1;
-    } else {
-        for (int i = 0; i < reps; i++) {
-            Result r = run_parallel(s, N, ops, mf, T, sched, chunk, red, zq);
-            tc[i] = r.t_circ; tr[i] = r.t_red; norm_err = fabs(r.norm - 1);
-        }
-        circ_ms = median(tc, reps) * 1e3; red_ms = median(tr, reps) * 1e3;
-    }
-    char sp[32] = "NA", ef[32] = "NA", asp[32] = "NA";
-    if (baseline || sched == S_SEQ) {
-        double sup = sched == S_SEQ ? 1.0 : seq_ms / circ_ms;
-        snprintf(sp, sizeof sp, "%.3f", sup);
-        snprintf(ef, sizeof ef, "%.3f", sup / T);
-        if (abs_seq_ms > 0) snprintf(asp, sizeof asp, "%.3f", abs_seq_ms / circ_ms);
-    }
-    double flops = 0, bytes = 0;
-    for (int i = 0; i < mf; i++) op_cost(&ops[i], N, &flops, &bytes);
-    const double ai = bytes > 0 ? flops / bytes : 0;
-    const double gflops = flops / (circ_ms * 1e-3) / 1e9;
+    ThreadPool pool;
 
-    char tag[32] = "-";
-    if (!strcmp(circ, "random")) snprintf(tag, sizeof tag, "%s", topo);
-    else if (!strcmp(circ, "target")) snprintf(tag, sizeof tag, "q%d", tq);
-    printf("%s,%d,%d,%s,%d,%s,%d,%zu,%s,%.3f,%.3f,%s,%s,%.2e,%d,%d,%d,%.2f,%.2f,%s\n", circ, n, depth,
-           tag, C.m, sched_name(sched), T,
-           sched == S_DYN_MUTEX || sched == S_DYN_ATOMIC ? chunk : (size_t)0,
-           red == RED_MUTEX ? "mutex" : "partial", circ_ms, red_ms, sp, ef, norm_err,
-           fuse, bblk, mf, ai, gflops, asp);
+    if (thread_pool_init(&pool, threads) != 0) {
 
-    free(tc); free(tr); free(tb); aligned_free(s); free(C.g);
-    if (ops != ops_plain) free_ops(ops, mf);
-    free(ops_plain);
-    return 0;
+        free(reference);
+        free(state);
+        free_fused(&F);
+        free(C.g);
+
+        return EXIT_FAILURE;
+    }
+
+    /* =====================================================
+       6. PARALLEL FUSION CONSTRUCTION
+       ===================================================== */
+
+    double prep_start = now_seconds();
+
+    build_fused_matrices_parallel(
+        &F,
+        &C,
+        &pool
+    );
+
+    double prep_time =
+        now_seconds() - prep_start;
+
+    /* =====================================================
+       7. PARALLEL TILED STATEVECTOR EXECUTION
+       ===================================================== */
+
+    double start = now_seconds();
+
+    run_fused(
+        state,
+        N,
+        n,
+        &F,
+        &pool
+    );
+
+    double elapsed =
+        now_seconds() - start;
+
+    /* =====================================================
+       8. DESTROY THREAD POOL
+       ===================================================== */
+
+    thread_pool_destroy(&pool);
+
+    /* =====================================================
+       9. CALCULATE METRICS
+       ===================================================== */
+
+    double norm, z0;
+
+    calculate_metrics(
+        state, N, &norm, &z0
+    );
+
+    double fusion_ratio =
+        F.count > 0 ?
+        (double)C.m / F.count : 0.0;
+
+    /* =====================================================
+       10. REPORT RESULTS
+       ===================================================== */
+
+    printf(
+        "FUSED n=%d layers=%d gates=%d ops=%d "
+        "T=%d tile=%d max_fuse=%d "
+        "grouping_time=%.9f s "
+        "prep_time=%.9f s time=%.9f s "
+        "norm=%.12f <Z0>=%.12f fusion_ratio=%.3f",
+        n,
+        layers,
+        C.m,
+        F.count,
+        threads,
+        TILE_SIZE,
+        MAX_FUSE_QUBITS,
+        grouping_time,
+        prep_time,
+        elapsed,
+        norm,
+        z0,
+        fusion_ratio
+    );
+
+    if (validate) {
+
+        double error = state_difference(
+            state,
+            reference,
+            N
+        );
+
+        printf(
+            " max_state_error=%.3e",
+            error
+        );
+
+        if (error > 1e-10)
+            printf(" VALIDATION_FAILED\n");
+        else
+            printf(" VALIDATION_OK\n");
+    }
+    else {
+        printf("\n");
+    }
+
+    /* =====================================================
+       11. CLEANUP
+       ===================================================== */
+
+    free(reference);
+    free(state);
+    free_fused(&F);
+    free(C.g);
+
+    return EXIT_SUCCESS;
 }

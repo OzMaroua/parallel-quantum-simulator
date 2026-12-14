@@ -17,6 +17,7 @@ benchmarks/plots/*.png
 *.nsys-rep
 *.qdrep
 *.sqlite
+./docs/*
 
 # IDE and OS files
 .vscode/
