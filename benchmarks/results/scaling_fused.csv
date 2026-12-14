@@ -1,0 +1,13 @@
+circuit,n,depth,topology,gates,sched,threads,chunk,reduce,circ_ms,red_ms,speedup,efficiency,norm_err,fuse,block_bits,ops,ai_flop_per_byte,gflops,abs_speedup
+random,16,20,linear,620,static,1,0,partial,68.699,0.037,0.922,0.922,2.35e-14,5,0,140,8.00,34.19,0.382
+random,16,20,linear,620,static,2,0,partial,48.402,0.025,1.346,0.673,1.24e-14,5,0,140,8.00,48.53,0.555
+random,16,20,linear,620,static,4,0,partial,41.924,0.030,1.535,0.384,1.09e-14,5,0,140,8.00,56.03,0.672
+random,16,20,linear,620,static,8,0,partial,30.385,0.036,2.092,0.261,7.22e-15,5,0,140,8.00,77.30,0.886
+random,18,20,linear,700,static,1,0,partial,990.928,0.493,0.402,0.402,6.88e-15,5,0,160,8.00,10.84,0.145
+random,18,20,linear,700,static,2,0,partial,596.336,0.306,0.653,0.327,8.22e-15,5,0,160,8.00,18.01,0.248
+random,18,20,linear,700,static,4,0,partial,322.016,0.175,1.873,0.468,1.34e-14,5,0,160,8.00,33.34,0.445
+random,18,20,linear,700,static,8,0,partial,144.066,0.096,2.629,0.329,9.77e-15,5,0,160,8.00,74.53,1.051
+random,20,20,linear,780,static,1,0,partial,4047.323,2.017,0.999,0.999,3.38e-14,5,0,180,7.56,11.28,0.228
+random,20,20,linear,780,static,2,0,partial,927.171,0.643,1.874,0.937,1.45e-14,5,0,180,7.56,49.22,0.824
+random,20,20,linear,780,static,4,0,partial,907.631,0.530,1.980,0.495,9.33e-15,5,0,180,7.56,50.28,0.859
+random,20,20,linear,780,static,8,0,partial,623.905,0.480,4.394,0.549,8.88e-15,5,0,180,7.56,73.14,1.287

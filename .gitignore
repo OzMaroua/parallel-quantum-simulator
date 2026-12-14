@@ -9,10 +9,6 @@ __pycache__/
 .venv/
 venv/
 
-# Benchmark outputs
-benchmarks/results/*.csv
-benchmarks/plots/*.png
-
 # Profiling outputs
 *.nsys-rep
 *.qdrep
